@@ -22,13 +22,29 @@ const { Notice, Setting, requestUrl } = require('obsidian');
 const { t } = require('./i18n.js');
 
 /* ── 黑名單：全站適用的追蹤參數 ── */
+/* 2026-11-24 依健檢（docs/HEALTH-CHECK-20260930.md 第三節第 8 項）收窄，以下參數不再一律刪：
+     • usg：Google 轉址連結（google.com/url?q=…&usg=…）的簽章。刪掉後點開會卡在
+       「您即將離開 Google」的轉址警告頁，等於把可直接點的連結弄壞。
+     • share_url：有些站拿它當功能參數（分享頁要分享的目標網址）。移到只對 TikTok 生效。
+     • Medium 的 sk：friend link 的金鑰（付費牆文章靠它免費讀），刪了別人點開就讀不到。
+     • at_ 與 pk_ 前綴：前綴太寬（pk_ 在很多後台是 primary key，例如 ?pk_id=123），
+       改成只列 AT Internet／Matomo 實際用的那幾個名字。 */
 const EXACT = new Set([
   // Meta：Threads / Instagram / Facebook
   'xmt', 'slof', 'igsh', 'igshid', 'fbclid', 'mibextid', 'rdid', 'ig_rid',
-  'share_url', 'shid', 'fb_action_ids', 'fb_action_types', 'fb_source',
-  // Google / DoubleClick / Ads
+  'shid', 'fb_action_ids', 'fb_action_types', 'fb_source',
+  // Google / DoubleClick / Ads（usg 不在這裡：見上方說明）
   'gclid', 'gclsrc', 'dclid', 'gbraid', 'wbraid', 'gad_source', 'gad', 'srsltid',
-  'ved', 'usg', 'sca_esv', 'sourceid',
+  'ved', 'sca_esv', 'sourceid',
+  // Matomo／Piwik 的 pk_*（原本是前綴整批刪）
+  'pk_campaign', 'pk_cpn', 'pk_kwd', 'pk_keyword', 'pk_source', 'pk_medium',
+  'pk_content', 'pk_cid', 'pk_group', 'pk_vid',
+  // AT Internet（Piano Analytics）的 at_*（原本是前綴整批刪）
+  'at_medium', 'at_campaign', 'at_platform', 'at_creation', 'at_variant', 'at_format',
+  'at_send_date', 'at_recipient_id', 'at_recipient_list', 'at_link', 'at_link_id',
+  'at_link_type', 'at_link_origin', 'at_ptr_name', 'at_ptr_type', 'at_type',
+  'at_emailtype', 'at_source', 'at_content', 'at_term', 'at_custom1', 'at_custom2',
+  'at_custom3', 'at_custom4',
   // 其他廣告平台
   'msclkid', 'twclid', 'ttclid', 'li_fat_id', 'epik', 'yclid', 'rb_clickid',
   'irclickid', 'cjevent', 'awc',
@@ -51,10 +67,10 @@ const EXACT = new Set([
 /* ── 黑名單：前綴比對（大小寫不敏感） ── */
 const PREFIX = [
   'utm_',      // Google Analytics 家族
-  'pk_', 'mtm_', 'piwik_', 'matomo_',
+  'mtm_', 'piwik_', 'matomo_',   // pk_ 改列在 EXACT（2026-11-24）
   'stm_', 'vero_', 'oly_', 'hsa_', '_hs',
   'pd_rd_', 'pf_rd_',
-  'at_', 'wickedid',
+  'wickedid',                    // at_ 改列在 EXACT（2026-11-24）
 ];
 
 /* ── 只在特定網域才算追蹤碼的通用參數名 ──
@@ -64,9 +80,10 @@ const HOST_EXTRA = [
   { test: /(^|\.)(youtube\.com|youtu\.be|music\.youtube\.com)$/i, names: ['si', 'pp', 'feature', 'ab_channel'] },
   { test: /(^|\.)(spotify\.com|spoti\.fi)$/i,             names: ['si', 'nd', 'context'] },
   { test: /(^|\.)(amazon\.[a-z.]+|amzn\.to)$/i,           names: ['ref', 'ref_', 'tag', 'th', 'creative'] },
-  { test: /(^|\.)(tiktok\.com)$/i,                        names: ['_r', '_t', 'refer', 'checksum'] },
+  { test: /(^|\.)(tiktok\.com)$/i,                        names: ['_r', '_t', 'refer', 'checksum', 'share_url'] },
   { test: /(^|\.)(bilibili\.com|b23\.tv)$/i,              names: ['spm_id_from', 'from', 'seid', 'buvid'] },
-  { test: /(^|\.)(medium\.com)$/i,                        names: ['source', 'sk'] },
+  // sk 是 friend link 的金鑰，不能刪（2026-11-24）
+  { test: /(^|\.)(medium\.com)$/i,                        names: ['source'] },
   { test: /(^|\.)(reddit\.com|redd\.it)$/i,               names: ['share_id', 'utm_name', 'rdt'] },
   { test: /(^|\.)(pinterest\.[a-z.]+|pin\.it)$/i,         names: ['nic_v', 'nic_v1', 'sender'] },
   { test: /(^|\.)(shopee\.[a-z.]+|xiaohongshu\.com|xhslink\.com)$/i, names: ['xptdk', 'app_platform', 'apptime', 'share_from'] },

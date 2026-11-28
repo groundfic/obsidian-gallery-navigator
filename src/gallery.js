@@ -6,26 +6,47 @@
  * 核心封面/標籤邏輯移植自 vault 內的 BASE/Code/Collections code.md (js-engine)。
  */
 
-const { Plugin, ItemView, MarkdownView, TFolder, TFile, Menu, FuzzySuggestModal, SuggestModal, Notice, setIcon, addIcon, getIconIds, Modal, requestUrl, PluginSettingTab, Setting, loadPdfJs } = require('obsidian');
+const { Plugin, ItemView, MarkdownView, TFolder, TFile, Menu, FuzzySuggestModal, SuggestModal, Notice, setIcon, addIcon, getIconIds, Modal, requestUrl, PluginSettingTab, Setting, loadPdfJs, normalizePath } = require('obsidian');
 const { t, setLang, isZh } = require('./i18n.js');
-const { ThumbCache } = require('./thumbs.js');
-const { DimPrefetcher } = require('./dims.js');
+const { ThumbCache, THUMB_MAX, THUMB_DROPPED, hash64 } = require('./thumbs.js');
+const { DimPrefetcher, imageSizeFromBytes, exceedsImageBudget } = require('./dims.js');
 const { setupCanvasImageToNote } = require('./canvasnote.js');
 const { VirtualWall } = require('./virtual.js');
 const { downscaleBytes, withTimeout } = require('./linkcard.js');   // og-cache 的縮圖與逾時沿用同一支
 const { splitState, mergeShared, deepEqual, isPlainObject, clone: cloneState } = require('./statesync.js');
 const { startReorderDrag } = require('./treereorder.js');
+// 全文搜尋拆到 search.js（2026-11-24）；它需要的 coverSrc 等由下方 initSearch() 注入，見「Plugin」段開頭
+const { init: initSearch, gnSnippet, gnHighlightTerms, gnHighlightInto, GnSearchModal, GnSearchIndex } = require('./search.js');
+// 對話框（交換圖片、資料夾選擇器、確認刪除、文字輸入、圖示選擇器）拆到 modals.js（2026-11-29）；
+// 它需要的 IMG_EXT 等由下方 initModals() 注入，見「View」段開頭
+const { init: initModals, SwapImageModal, FolderSuggest, ConfirmModal, InputModal, IconPickerModal } = require('./modals.js');
+// 瀑布流版面引擎拆到 masonry.js（2026-11-29）；它不依賴這支的任何東西，所以不需要 init 注入
+const { MasonryLayout } = require('./masonry.js');
+// 設定頁拆到 settings.js（2026-11-29）；它只用 obsidian、i18n 與建構子傳進來的 plugin，不需要 init 注入
+const { GallerySettingTab } = require('./settings.js');
 
 // 這台裝置的檢視狀態存在 Obsidian 的本機儲存空間時用的 key（見 statesync.js）
 const LOCAL_STATE_KEY = 'gallery-navigator-view-state';
 
-/* og-cache 治理（2026-08-12）：
+/* og-cache 治理（2026-08-12；縮圖規則 2026-11-16 修訂）：
    • 網路失敗的負記錄有效期 15 分鐘（「確定沒有 og:image」則是永久，兩者分開記）
-   • 下載的圖超過 300KB 就縮到 640px 再落地——卡片最寬約 300px，存 1200px 原圖純屬浪費
-     （實測 325 檔長到 70MB） */
+   • 下載的圖「超過 300KB，或長邊超過 OG_MAX_EDGE（1280px）」就縮再落地：
+     寬 ≤ 640、高 ≤ 1280，輸出 JPEG。卡片最寬約 300px，存原圖純屬浪費（2026-08 實測 325 檔長到 70MB）。
+   • 為什麼要加長邊條件：舊規則只看檔案大小，壓得好的大圖會漏掉 ——
+     實測 2536×1288 的 JPEG 只有 247KB，原封不動落地，88px 寬的封面得解碼 13MB 的點陣圖。
+     2026-11-16 唯讀統計：og-cache 可解析的 369 張裡，長邊 > 1280 卻 ≤ 300KB 的有 65 張。
+   • 尺寸從檔頭讀（dims.js 的 imageSizeFromBytes），不為了量尺寸多解碼一次；
+     讀不出來（AVIF、壞檔）就只看檔案大小，等於舊規則。
+   • 1280＝thumbs.js 的 THUMB_MAX × 2，直接共用常數不另寫數字：
+     那支用它當「原圖解碼成本開始有感」的分界（640～1280 那段解碼本來就不貴）。
+     注意 thumbs.js「夠小、不必做縮圖」本身是 THUMB_MAX（640），這裡刻意沒有用到 640 ——
+     那會把幾乎所有標準 1200×630 的 og 圖都重新編碼，連帶把有透明的 PNG 底變黑。
+   • 高度也要限（OG_MAX_EDGE）：只限寬的話直式長圖縮完還是很大（1080×4000 → 640×2370），
+     而且縮完的結果自己就會再踩到長邊門檻。 */
 const OG_FAIL_TTL = 15 * 60 * 1000;
 const OG_MAX_IMAGE_BYTES = 300 * 1024;
 const OG_DOWNSCALE_WIDTH = 640;
+const OG_MAX_EDGE = THUMB_MAX * 2;
 
 /* 長寬比索引裡，同一個筆記／檔案路徑可能對應三種 key。
    刪除／改名時三種都要一起清或搬，少一種就會留下永遠回收不掉的孤兒。 */
@@ -142,6 +163,10 @@ function isImeKey(e) {
   return !!(e && (e.isComposing || e.keyCode === 229));
 }
 
+/* 左樹鍵盤導覽認得的列（2026-11-24）：資料夾列＋根目錄列。
+   不用 [data-path]：標籤列也有 data-path（見 folderRowEls 的說明）。 */
+const TREE_KB_SEL = '.gn-tnode[data-gn-folder], .gn-tnode[data-gn-root]';
+
 // 穩健複製：優先 clipboard API，失敗退回 textarea+execCommand（手機 webview 常需要），並給提示
 // okMsg：自訂成功提示（例如批次複製時顯示筆數，避免把整串多行內容塞進 Notice）
 async function copyToClipboard(text, okMsg) {
@@ -169,276 +194,6 @@ async function copyToClipboard(text, okMsg) {
   }
 }
 
-
-/* ===== 瀑布流版面引擎（shortest-column：每張卡都放進目前最矮的那一欄） ===== */
-
-class MasonryLayout {
-  constructor(container, opts) {
-    opts = opts || {};
-    this.container = container;
-    this.gap = opts.gap || 10;
-    this.minCol = opts.minCol || 150;
-    this.fixedCols = opts.fixedCols || 0;   // >0 = 強制固定欄數（手機用）
-    this.items = [];
-    this._lastW = 0;
-    this._raf = 0;
-    container.style.position = 'relative';
-    this.ro = new ResizeObserver(() => {
-      if (this.container.clientWidth !== this._lastW) this.scheduleLayout();
-    });
-    this.ro.observe(container);
-    /* 任何圖片（含之後才插入的縮圖/連結圖/PDF 圖）載入完成 → 重排。
-       load 事件不會冒泡，但捕獲階段抓得到，一條就涵蓋所有後續插入的圖。
-       ⚠️ 這個監聽**必須**在 destroy() 裡移除，見該處說明。 */
-    this._destroyed = false;
-    /* 只把「那一張卡」標記成要重量測（見 layout 的說明）。
-       抓不到對應的卡就退回全量重量，行為與舊版一致。 */
-    this._onLoad = (e) => this.scheduleLayout(this._itemOf(e && e.target));
-    container.addEventListener('load', this._onLoad, true);
-    /* 量測與寫入的快取（2026-08-05）：
-         _hCache 卡片高度、_pos 上次寫入的 left/top、_elW 上次寫入的 width。
-       非虛擬化路徑下，每張晚到的預覽圖以前都會讓「整面牆」重量測 + 整批重寫定位。 */
-    this._hCache = new WeakMap();
-    this._pos = new WeakMap();
-    this._elW = new WeakMap();
-    this._dirty = new Set();     // 這一輪要重量測的卡
-    this._fullDirty = true;      // true = 這一輪全部重量測
-    this._lastH = -1;
-  }
-  /* 外部通知「某個節點底下的內容變了」（內文預覽載入、og 圖插入、PDF 縮圖…）。
-       • 節點不在這面牆裡 → 這面牆什麼都沒變，不用動
-       • 在這面牆裡 → 只標記那張卡
-       • 不知道是哪個節點（node 為 null）→ 保守起見全量重量 */
-  noteChanged(node) {
-    if (!node) { this.scheduleLayout(); return; }
-    if (!this.container.contains(node)) return;
-    this.scheduleLayout(this._itemOf(node));
-  }
-  // 從事件目標往上找到「container 的直接子元素」＝那張卡
-  _itemOf(node) {
-    let n = node;
-    while (n && n.parentElement && n.parentElement !== this.container) n = n.parentElement;
-    return n && n.parentElement === this.container ? n : null;
-  }
-  add(el) {
-    el.style.position = 'absolute';
-    el.style.top = '0';
-    el.style.left = '0';
-    this.items.push(el);
-    // ⚠️ 這裡**不要**再逐張 img 掛 load：建構式已在 container 用捕獲階段接了所有
-    //    後代的 load（見上方註解），逐張再掛一次等於同一張圖觸發兩次 scheduleLayout。
-    //    rAF 會合併所以不致命，但 layout() 是 O(全部卡片)，白跑一次代價不小。
-    this.scheduleLayout(el);   // 新卡：只有它需要量測
-  }
-  clear() {
-    this.items = [];
-    this.container.empty();
-    this.container.style.height = '0px';
-    this._lastW = 0;
-    this._lastH = 0;
-    this._dirty.clear();
-    this._fullDirty = true;
-  }
-  // 事後才發現不該顯示的項目（例如拿不到 gif 的動態 pin）→ 移除並重排
-  remove(el) {
-    const i = this.items.indexOf(el);
-    if (i >= 0) this.items.splice(i, 1);
-    el.remove();
-    this.scheduleLayout();
-  }
-  setMinCol(w) { this.minCol = w; this.scheduleLayout(); }
-  /* el 有給 → 只有那張卡需要重量測；沒給 → 全量重量（不知道誰變了時的安全預設）。
-     同一幀內只要有任何一次沒給 el，這一輪就是全量。 */
-  scheduleLayout(el) {
-    if (el) this._dirty.add(el); else this._fullDirty = true;
-    if (this._destroyed || this._raf) return;
-    this._raf = requestAnimationFrame(() => { this._raf = 0; this.layout(); });
-  }
-  layout() {
-    if (this._destroyed) return;
-    const W = this.container.clientWidth;
-    if (!W || !this.items.length) { if (!this.items.length) this.container.style.height = '0px'; return; }
-    this._lastW = W;
-    const cols = this.fixedCols || Math.max(1, Math.floor((W + this.gap) / (this.minCol + this.gap)));
-    const colW = (W - this.gap * (cols - 1)) / cols;
-    // 只有真的變了才寫 width（同值也寫會讓整牆樣式失效 → 白白多一次 reflow）
-    let wChanged = false;
-    for (const el of this.items) {
-      if (this._elW.get(el) === colW) continue;
-      el.style.width = colW + 'px';
-      this._elW.set(el, colW);
-      wChanged = true;
-    }
-    if (wChanged && colW !== this._lastColW) this._fullDirty = true;   // 欄寬變 → 所有高度都不能用了
-    this._lastColW = colW;
-
-    /* 高度只重量 dirty 的卡。以前是 items.map(offsetHeight)：
-       任何一張晚到的圖載入完成，整面牆（可能數百張）就重量一次，
-       跨幀連續載入＝連續滿版 reflow。 */
-    const full = this._fullDirty;
-    const dirty = this._dirty;
-    const heights = this.items.map((el) => {
-      if (!full && !dirty.has(el)) {
-        const c = this._hCache.get(el);
-        if (c !== undefined) return c;
-      }
-      const h = el.offsetHeight;
-      this._hCache.set(el, h);
-      return h;
-    });
-    dirty.clear();
-    this._fullDirty = false;
-
-    const colH = new Array(cols).fill(0);
-    this.items.forEach((el, i) => {
-      let c = 0;
-      for (let k = 1; k < cols; k++) if (colH[k] < colH[c]) c = k;      // 找最矮的欄
-      const L = c * (colW + this.gap), T = colH[c];
-      const p = this._pos.get(el);
-      if (!p || p.l !== L || p.t !== T) {                               // 位置沒變就不寫
-        el.style.left = L + 'px';
-        el.style.top = T + 'px';
-        this._pos.set(el, { l: L, t: T });
-      }
-      /* 定位完成才讓卡片現身（2026-08-10）。
-         .gn-card 是 position: absolute，但 left/top 要等到這裡（rAF）才寫 ——
-         在那之前所有卡片都疊在容器原點，畫面上會閃一下「一疊卡片」。
-         addClass 是冪等的，之後每次重排重複加不會重跑動畫。 */
-      el.classList.add('gn-placed');
-      colH[c] += heights[i] + this.gap;
-    });
-    const H = Math.max.apply(null, colH);
-    if (H !== this._lastH) { this.container.style.height = H + 'px'; this._lastH = H; }
-  }
-  /* ⚠️ 一定要把容器上的 load 監聽也拿掉，否則會變成「殭屍 masonry」。
-
-     虛擬化模式下 makeGrid() 仍會建一個 MasonryLayout，
-     renderVirtual() 隨即把它 destroy() —— 但容器（.gn-grid）還活著，
-     而且卡片都不經過 masonry.add()，所以它的 items 永遠是空的。
-     舊版 destroy() 沒移除 load 監聽，於是每當牆上任何一張圖載入完成：
-       load（捕獲）→ scheduleLayout() → layout()
-       → items.length === 0 → container.style.height = '0px'
-     容器高度被歸零 → 不再撐開 → scrollHeight 改由「目前掛載的十幾張
-     絕對定位卡片」決定 → 卡片一直掛載/卸載 → 捲軸拇指狂跳。
-
-     實測：8 秒內 grid 高度 50173 → 0 → 50173，scrollHeight 變動 66 次，
-     而 VirtualWall 自己一次高度都沒寫（heightWrites = 0）—— 兇手就是這裡。 */
-  destroy() {
-    this._destroyed = true;
-    if (this._onLoad) this.container.removeEventListener('load', this._onLoad, true);
-    if (this.ro) this.ro.disconnect();
-    if (this._raf) cancelAnimationFrame(this._raf);
-  }
-}
-
-/* ===== 交換圖片：挑一張 vault 內的圖替換掉筆記裡的嵌入（2026-07-20）=====
-   視窗＝「最近修改的圖片瀑布牆」＋檔名搜尋；點一張就替換。
-   分批渲染（同卡片牆的理由：img/ 可能有數千張，一次畫完手機會爆記憶體）。 */
-class SwapImageModal extends Modal {
-  constructor(app, oldFile, onPick) {
-    super(app);
-    this.oldFile = oldFile;      // 目前這張圖的 vault 檔案（TFile）
-    this.onPick = onPick;        // 選定新圖的回呼
-    this.q = '';
-    this.drawn = 0;
-    // ⚠️ 一次畫太多會爆記憶體：img/ 可能有數千張高解析原圖，
-    //    同時解碼 60 張（每張數 MB~十幾 MB）足以讓 Obsidian 當掉。
-    //    → 一批 18 張、捲到才補；並限制候選總數（見 candidates()）。
-    this.CHUNK = document.body.classList.contains('is-mobile') ? 12 : 18;
-    this.MAX = 300;
-  }
-
-  onOpen() {
-    this.modalEl.addClass('gn-swap-modal');
-    const { contentEl } = this;
-    contentEl.empty();
-
-    contentEl.createDiv('gn-swap-title').setText(t('Swap image'));
-
-    // 搜尋列：即時篩檔名/路徑
-    const search = contentEl.createEl('input', { type: 'search', cls: 'gn-swap-search' });
-    search.placeholder = t('Filter by file name…');
-    /* 去抖 150ms：每個 keystroke 重畫整面牆（含建 MasonryLayout、掛卡片）太貴。
-       畫廊內的搜尋列本來就有去抖，這裡比照。 */
-    search.addEventListener('input', () => {
-      const v = search.value.trim().toLowerCase();
-      if (v === this.q) return;
-      clearTimeout(this._qT);
-      this._qT = setTimeout(() => { this.q = v; this.renderWall(); }, 150);
-    });
-    setTimeout(() => search.focus(), 0);
-
-    this.wallEl = contentEl.createDiv('gn-swap-wall');
-    this.renderWall();
-
-    // 捲到底補下一批
-    this.wallEl.addEventListener('scroll', () => {
-      if (this.wallEl.scrollTop + this.wallEl.clientHeight >= this.wallEl.scrollHeight - 600) this.drawNext();
-    }, { passive: true });
-  }
-
-  /* 基底清單（全 vault 圖片、依最近修改排序、排除目前這張）只算一次。
-     以前每個 keystroke 都重跑 getFiles() + 副檔名 filter + 全量 sort——
-     vault 有 4000+ 張圖，打一個字就是一次全表掃描加排序。
-     視窗開著的期間清單不會變，篩選只是在這份基底上做 includes。 */
-  baseList() {
-    if (this._base) return this._base;
-    const cur = this.oldFile ? this.oldFile.path : '';
-    const list = this.app.vault.getFiles()
-      .filter((f) => IMG_EXT.test(f.path) && f.path !== cur);
-    list.sort((a, b) => b.stat.mtime - a.stat.mtime);
-    // 先存「已排序的全部」：篩選後還是要能從全體挑出最近的 MAX 張
-    this._base = list;
-    return list;
-  }
-
-  candidates() {
-    const base = this.baseList();
-    const list = this.q ? base.filter((f) => f.path.toLowerCase().includes(this.q)) : base;
-    return list.slice(0, this.MAX);   // 只留最近的 N 張：沒人會捲到第 300 張，也避免記憶體壓力
-  }
-
-  renderWall() {
-    this.wallEl.empty();
-    this.drawn = 0;
-    if (this.masonry) { try { this.masonry.destroy(); } catch (e) {} }
-    const grid = this.wallEl.createDiv('gn-swap-grid');
-    const isMobileUI = document.body.classList.contains('is-mobile');
-    this.masonry = new MasonryLayout(grid, { gap: 10, minCol: isMobileUI ? 110 : 130 });
-    this.grid = grid;
-    this.list = this.candidates();
-    if (!this.list.length) {
-      this.wallEl.createDiv('gn-swap-empty').setText(t('No images found'));
-      return;
-    }
-    this.drawNext();
-  }
-
-  drawNext() {
-    if (!this.list || this.drawn >= this.list.length) return;
-    const end = Math.min(this.drawn + this.CHUNK, this.list.length);
-    for (let i = this.drawn; i < end; i++) {
-      const f = this.list[i];
-      const cell = this.grid.createDiv('gn-swap-cell');
-      const img = cell.createEl('img');
-      img.src = this.app.vault.getResourcePath(f);
-      img.loading = 'lazy';
-      img.decoding = 'async';
-      cell.createDiv('gn-swap-name').setText(f.name);
-      cell.setAttr('title', f.path);
-      cell.onclick = () => { this.close(); this.onPick(f); };
-      this.masonry.add(cell);
-    }
-    this.drawn = end;
-  }
-
-  onClose() {
-    clearTimeout(this._qT);          // 關閉後別再觸發一次重畫
-    this._base = null;               // 放掉基底清單（數千個 TFile 參照）
-    if (this.masonry) { try { this.masonry.destroy(); } catch (e) {} }
-    this.contentEl.empty();
-  }
-}
 
 /* ===== 常數 / 資料邏輯 ===== */
 
@@ -545,7 +300,9 @@ function hashStr(s) {
 }
 
 // 解析封面：frontmatter.cover → 後備:內文第一張嵌入圖。支援 ![[...]]、外部網址、去隱形字元。
-function coverSrc(app, cache, path) {
+// 回傳 { src, file }：file 是封面在 vault 裡的 TFile（外部網址沒有檔案，為 null）。
+// 卡片牆要靠 file 走縮圖快取（thumbs.js 只吃 TFile），所以兩者一起回傳。
+function coverResolve(app, cache, path) {
   let raw = cache && cache.frontmatter ? cache.frontmatter.cover : null;
   if (raw == null) {
     const emb = ((cache && cache.embeds) || [])
@@ -554,13 +311,17 @@ function coverSrc(app, cache, path) {
     if (raw == null) return null;
   }
   let s = String(raw).replace(INVISIBLE, '').trim();
-  if (/^https?:\/\//i.test(s)) return s;
+  if (/^https?:\/\//i.test(s)) return { src: s, file: null };
   const m = s.match(/!?\[\[([^\]]+)\]\]/);
   if (m) s = m[1];
   s = s.split('|')[0].split('#')[0].trim();
   if (!s) return null;
   const f = app.metadataCache.getFirstLinkpathDest(s, path);
-  return f ? app.vault.getResourcePath(f) : null;
+  return f ? { src: app.vault.getResourcePath(f), file: f } : null;
+}
+function coverSrc(app, cache, path) {
+  const r = coverResolve(app, cache, path);
+  return r ? r.src : null;
 }
 
 /* ===== 封面解析快取（2026-08-05）=====
@@ -573,19 +334,28 @@ function coverSrc(app, cache, path) {
        光靠 mtime 比對會把過期結果永久黏住）
      • vault create / delete / rename → 整份清掉（封面可能指向別的檔案，
        那個檔案被改名/刪除時 md 自己的 mtime 不會變） */
-const _coverCache = new Map();   // path → { mtime, src }
+const _coverCache = new Map();   // path → { mtime, src, file }
 function invalidateCoverCache(path) {
   if (path) _coverCache.delete(path); else _coverCache.clear();
 }
-function coverFor(app, f, isImg) {
+function coverEntry(app, f, isImg) {
   const hit = _coverCache.get(f.path);
-  if (hit && hit.mtime === f.stat.mtime) return hit.src;
-  const src = isImg
-    ? app.vault.getResourcePath(f)
-    : coverSrc(app, app.metadataCache.getFileCache(f), f.path);
+  if (hit && hit.mtime === f.stat.mtime) return hit;
+  const r = isImg
+    ? { src: app.vault.getResourcePath(f), file: f }
+    : coverResolve(app, app.metadataCache.getFileCache(f), f.path);
   if (_coverCache.size > 20000) _coverCache.clear();   // 上限防呆，成本只是重算一次
-  _coverCache.set(f.path, { mtime: f.stat.mtime, src });
-  return src;
+  const ent = { mtime: f.stat.mtime, src: r ? r.src : null, file: r ? r.file : null };
+  _coverCache.set(f.path, ent);
+  return ent;
+}
+function coverFor(app, f, isImg) {
+  return coverEntry(app, f, isImg).src;
+}
+/* 封面在 vault 裡的圖檔（TFile）；外部網址或沒有封面時為 null。
+   與 coverFor 共用同一份快取，不會多解析一次。 */
+function coverFileFor(app, f, isImg) {
+  return coverEntry(app, f, isImg).file || null;
 }
 
 function itemFromFile(app, f) {
@@ -690,6 +460,14 @@ function iconForExt(ext) {
 }
 
 // 排序選項：value → { label, fn }
+/* 名稱排序用的比較器（2026-11-24）。
+   以前每次比較都呼叫 a.localeCompare(b, 'zh-Hant')：帶 locale 參數時，引擎可能每一次呼叫
+   都要重新解析 locale、建立排序器（視引擎實作而定），4000 張卡排一次就是數萬次比較。依規格，
+   localeCompare(b, locales) 等同 new Intl.Collator(locales).compare(a, b)（原本沒帶 options，
+   這裡也不帶），所以結果完全一致，只是建一次重複使用。
+   compare 是 getter 回傳的綁定函式，可以直接拆下來用。 */
+const cmpZhHant = new Intl.Collator('zh-Hant').compare;
+
 /* 排序。icon 是給工具列的「輪播式排序鈕」用的（2026-08-10）——
    點一下換下一種，圖示直接反映目前的排序，不開選單。
    ⚠️ 物件的 key 順序就是輪播順序，調整順序前先想清楚：
@@ -701,8 +479,8 @@ const SORTS = {
   /* ⚠️ 是 `arrow-down-az` 不是 `arrow-down-a-z`。lucide 後來把這兩顆改名加了連字號，
      但 Obsidian 內建的是**改名前**的版本 —— 用新名字不會報錯，只是靜靜地畫不出圖示
      （setIcon 找不到就什麼都不做）。加圖示前先確認名字在這個 Obsidian 版本裡存在。 */
-  az: { label: 'Name A→Z', icon: 'arrow-down-az', fn: (a, b) => a.name.localeCompare(b.name, 'zh-Hant') },
-  za: { label: 'Name Z→A', icon: 'arrow-up-az', fn: (a, b) => b.name.localeCompare(a.name, 'zh-Hant') },
+  az: { label: 'Name A→Z', icon: 'arrow-down-az', fn: (a, b) => cmpZhHant(a.name, b.name) },
+  za: { label: 'Name Z→A', icon: 'arrow-up-az', fn: (a, b) => cmpZhHant(b.name, a.name) },
 };
 const SORT_KEYS = Object.keys(SORTS);
 /* 合法的圖片卡版面。單一來源，全域設定與資料夾覆寫都用它驗證 ——
@@ -747,6 +525,14 @@ const CARD_PALETTE = [
   { key: 'c-grey',   label: 'Grey', bg: '#e5e3de', fg: '#2a2a2a' },
 ];
 const CARD_PALETTE_BY_KEY = Object.fromEntries(CARD_PALETTE.map((p) => [p.key, p]));
+/* 把色票套到卡片上。只給 CSS 兩個「原料」，哪個當底、哪個當字由 CSS 依亮／深色決定
+   （見 gallery.css「卡片底色（feature 1）」）：深色主題會反過來用深色調當底。
+   行內 background 仍然要設（行內樣式才贏得過各版型的卡片底色規則），只是值改成變數。 */
+function applyCardColor(el, cp) {
+  el.style.setProperty('--gn-card-tone', cp.bg);
+  el.style.setProperty('--gn-card-ink', cp.fg);
+  el.style.background = 'var(--gn-colored-bg)';
+}
 
 // 自動配色用的彩色子集（排除米/灰/黑，讓預設更繽紛）
 const AUTO_KEYS = ['red', 'orange', 'yellow', 'green', 'teal', 'blue', 'pink'];
@@ -779,20 +565,51 @@ function extractPreview(raw, maxLines) {
     if (/^!\[\[.*\]\]$/.test(t)) continue;            // 內嵌圖片
     if (/^!\[.*\]\(.*\)$/.test(t)) continue;          // 外部圖片
     if (/^https?:\/\/\S+$/.test(t)) continue;          // 純網址行
-    const s = t
-      .replace(/^#{1,6}\s+/, '')                       // 標題符號
-      .replace(/^>\s?/, '')                            // 引用
+    if (/^([-*_])(?:\s*\1){2,}$/.test(t)) continue;    // 水平分隔線（--- *** ___，可夾空白）
+    // 表格分隔列（| --- | :--: |）：只由 | - : 空白組成，整行略過
+    if (t.includes('|') && t.includes('-') && /^[|:\-\s]+$/.test(t)) continue;
+    // 表格資料列：去頭尾的 |，各格清理後用「 · 」串起來，空格子略過。
+    // 只認「| 開頭」的行，避免一般句子裡的 | 被誤當表格。
+    // 格子裡的 \|（例如 [[筆記\|別名]]）是跳脫，不算分隔，先換成佔位字元再切。
+    if (t.startsWith('|')) {
+      const cells = t.replace(/\\\|/g, '\u0000')
+        .replace(/^\|/, '').replace(/\|$/, '')
+        .split('|')
+        .map((c) => previewInline(c.replace(/\u0000/g, '|')))
+        .filter(Boolean);
+      if (cells.length) out.push(cells.join(' · '));
+      continue;
+    }
+    if (/^[-*+]\s+\[[ xX]\]$/.test(t)) continue;       // 空白的待辦項目
+    let head = t
+      .replace(/^#{1,6}\s+/, '');                      // 標題符號
+    if (head.startsWith('>')) {
+      head = head.replace(/^>\s?/, '');                // 引用
+      // Callout 標頭：> [!type]+ 標題 → 只留標題；沒有標題就整行略過
+      if (/^\[![^\]]+\]/.test(head)) {
+        head = head.replace(/^\[![^\]]+\][+-]?\s*/, '');
+        if (!head) continue;
+      }
+    }
+    head = head
+      .replace(/^[-*+]\s+\[[ xX]\]\s+/, '• ')          // 待辦清單（- [ ] / - [x]）
       .replace(/^[-*+]\s+/, '• ')                      // 清單
-      .replace(/^\d+\.\s+/, '')                        // 數字清單
-      .replace(/!\[\[[^\]]+\]\]/g, '')                 // 行內嵌圖
-      .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')   // wiki 別名
-      .replace(/\[\[([^\]]+)\]\]/g, '$1')              // wiki 連結
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')         // md 連結
-      .replace(/[*_`~]/g, '')                          // 強調符號
-      .trim();
+      .replace(/^\d+\.\s+/, '');                       // 數字清單
+    const s = previewInline(head);
     if (s) out.push(s);
   }
   return out.join('\n');
+}
+
+// extractPreview 的行內清理（嵌圖、wiki／md 連結、強調符號）；表格每一格也共用這一段
+function previewInline(s) {
+  return s
+    .replace(/!\[\[[^\]]+\]\]/g, '')                 // 行內嵌圖
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')   // wiki 別名
+    .replace(/\[\[([^\]]+)\]\]/g, '$1')              // wiki 連結
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')         // md 連結
+    .replace(/[*_`~]/g, '')                          // 強調符號
+    .trim();
 }
 
 
@@ -882,7 +699,7 @@ function folderFileCount(folder) {
 
 // 依使用者自訂順序排列資料夾；未排過的(新資料夾)按名稱排在最後
 function orderFolders(items, savedOrder) {
-  const byName = (a, b) => a.name.localeCompare(b.name, 'zh-Hant');
+  const byName = (a, b) => cmpZhHant(a.name, b.name);
   if (!Array.isArray(savedOrder) || !savedOrder.length) return items.slice().sort(byName);
   const idx = new Map(savedOrder.map((p, i) => [p, i]));
   return items.slice().sort((a, b) => {
@@ -890,108 +707,6 @@ function orderFolders(items, savedOrder) {
     const ib = idx.has(b.folder.path) ? idx.get(b.folder.path) : Infinity;
     return ia !== ib ? ia - ib : byName(a, b);
   });
-}
-
-/* ===== 資料夾選擇器（移動目的地） ===== */
-
-class FolderSuggest extends FuzzySuggestModal {
-  constructor(app, onChoose, excludePath) {
-    super(app);
-    this.onChoose = onChoose;
-    /* 移動資料夾時排除自己與子孫，避免移進自己。
-       可傳單一路徑或路徑陣列（2026-08-18：批次移動要一次排除多個來源）。 */
-    this.excludePaths = !excludePath ? []
-      : (Array.isArray(excludePath) ? excludePath.filter(Boolean) : [excludePath]);
-    this.setPlaceholder(t('Move to which folder…'));
-  }
-  getItems() {
-    const root = this.app.vault.getRoot();
-    const folders = [root];
-    const walk = (f) => {
-      for (const c of f.children) if (c instanceof TFolder) { folders.push(c); walk(c); }
-    };
-    walk(root);
-    if (!this.excludePaths.length) return folders;
-    return folders.filter((f) =>
-      !this.excludePaths.some((p) => f.path === p || f.path.startsWith(p + '/')));
-  }
-  getItemText(f) { return f.path === '/' ? '/ (' + t('vault root') + ')' : f.path; }
-  onChooseItem(f) { this.onChoose(f); }
-}
-
-/* ===== 確認刪除對話框 ===== */
-
-class ConfirmModal extends Modal {
-  // extra（可選）：{ label, items: string[], checked } → 顯示勾選框＋檔案清單，
-  // onConfirm 會收到勾選狀態（既有呼叫端不接參數，不受影響）
-  constructor(app, message, onConfirm, extra) {
-    super(app);
-    this.message = message;
-    this.onConfirm = onConfirm;
-    this.extra = extra || null;
-  }
-  onOpen() {
-    const { contentEl } = this;
-    contentEl.createEl('p', { text: this.message });
-    let chk = null;
-    if (this.extra && this.extra.items && this.extra.items.length) {
-      const box = contentEl.createDiv('gn-confirm-extra');
-      const lab = box.createEl('label', { cls: 'gn-confirm-extra-label' });
-      chk = lab.createEl('input', { type: 'checkbox' });
-      chk.checked = this.extra.checked !== false;
-      lab.createSpan({ text: ' ' + this.extra.label });
-      const list = box.createDiv('gn-confirm-extra-list');
-      for (const p of this.extra.items) list.createDiv({ cls: 'gn-confirm-extra-item', text: p });
-    }
-    const btns = contentEl.createDiv('modal-button-container');   // 原生 class，主題才吃得到
-    const cancel = btns.createEl('button', { text: t('Cancel') });
-    cancel.onclick = () => this.close();
-    const ok = btns.createEl('button', { text: t('Delete') });
-    ok.addClass('mod-warning');
-    ok.onclick = () => { const withExtra = !!(chk && chk.checked); this.close(); this.onConfirm(withExtra); };
-  }
-  onClose() { this.contentEl.empty(); }
-}
-
-/* ===== 文字輸入對話框 ===== */
-
-class InputModal extends Modal {
-  // onCancel：使用者按取消／Esc／點外面關閉時呼叫。
-  // 批次流程（例如 Canvas 一次轉多張圖）需要靠它知道要中止剩下的，
-  // 沒有的話關掉視窗跟「送出空字串」無法區分。
-  constructor(app, title, initial, onSubmit, okLabel, onCancel) {
-    super(app);
-    this.titleText = title;
-    this.initial = initial || '';
-    this.onSubmit = onSubmit;
-    this.okLabel = okLabel || t('Create');
-    this.onCancel = onCancel || null;
-    this._submitted = false;
-  }
-  onOpen() {
-    const { contentEl } = this;
-    /* 用 Obsidian 的標準結構（2026-08-01）：
-       以前是裸 <h3> + 自訂的 .gn-modal-btns → 主題針對 .modal-title /
-       .modal-button-container 寫的規則全部套不到，按鈕只吃得到通用 <button>
-       樣式（在 Velocity 就變成兩顆巨大膠囊）。改用原生 class 之後，
-       這個對話框在任何主題下都會跟該主題其他對話框長得一樣。 */
-    this.setTitle(this.titleText);
-    const input = contentEl.createEl('input', { type: 'text', cls: 'gn-input' });
-    input.value = this.initial;
-    const btns = contentEl.createDiv('modal-button-container');
-    const cancel = btns.createEl('button', { text: t('Cancel') });
-    cancel.onclick = () => this.close();
-    const ok = btns.createEl('button', { text: this.okLabel });
-    ok.addClass('mod-cta');
-    const submit = () => { const v = input.value.trim(); if (v) { this._submitted = true; this.close(); this.onSubmit(v); } };
-    ok.onclick = submit;
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !isImeKey(e)) submit(); });
-    setTimeout(() => { input.focus(); input.select(); }, 0);
-  }
-  onClose() {
-    this.contentEl.empty();
-    if (!this._submitted && this.onCancel) this.onCancel();
-  }
 }
 
 /* ===== 資料夾自訂圖示 ===== */
@@ -1018,95 +733,13 @@ function iconExists(name) {
   if (!_iconIdSet) _iconIdSet = new Set(allIconIds());
   return _iconIdSet.has(name);
 }
-/** 顯示／搜尋用的短名：lucide-folder-open → folder-open */
-function iconLabel(id) { return id.replace(/^lucide-/, ''); }
 
-/* 圖示選擇器：搜尋框 + 網格 + **捲到底自動補下一批**。
-   lucide 有一千多個圖示，一次全部 setIcon 會建出一千多個 <svg>，開啟面板會卡一下
-   → 分批畫，哨兵進視野就補下一批（與卡片牆 renderInChunks 同一套機制）。 */
-const GN_ICONPICK_CHUNK = 120;
-
-class IconPickerModal extends Modal {
-  constructor(app, current, onPick, onReset) {
-    super(app);
-    this.current = current || '';
-    this.onPick = onPick;
-    this.onReset = onReset;
-    this._io = null;
-  }
-  onOpen() {
-    const { contentEl } = this;
-    this.setTitle(t('Choose folder icon'));
-    this.modalEl.addClass('gn-iconpick-modal');
-
-    const search = contentEl.createEl('input', { type: 'text', cls: 'gn-input' });
-    search.placeholder = t('Search icons…');
-
-    const hint = contentEl.createDiv('gn-iconpick-hint');
-    // 捲動容器包住網格：哨兵要當網格的**兄弟**而不是格子，否則它會佔掉一格版位
-    const scroll = contentEl.createDiv('gn-iconpick-scroll');
-    const grid = scroll.createDiv('gn-iconpick-grid');
-    const sentinel = scroll.createDiv('gn-iconpick-sentinel');
-
-    const all = allIconIds();
-    let hits = all;
-    let drawn = 0;
-
-    const drawNext = () => {
-      const end = Math.min(drawn + GN_ICONPICK_CHUNK, hits.length);
-      for (let i = drawn; i < end; i++) {
-        const id = hits[i];
-        const cell = grid.createDiv('gn-iconpick-cell');
-        cell.setAttr('aria-label', iconLabel(id));
-        if (id === this.current) cell.addClass('gn-iconpick-on');
-        setIconCached(cell, id);
-        cell.onclick = () => { this.close(); this.onPick(id); };
-      }
-      drawn = end;
-      const done = drawn >= hits.length;
-      if (done && this._io) { this._io.disconnect(); this._io = null; }
-      sentinel.style.display = done ? 'none' : '';
-      hint.setText(
-        !hits.length ? t('No icons found')
-          : done ? t('{{n}} icons', { n: hits.length })
-            : t('{{n}} of {{total}}', { n: drawn, total: hits.length })
-      );
-    };
-
-    const reset = (q) => {
-      const key = q.trim().toLowerCase();
-      hits = key ? all.filter((id) => iconLabel(id).includes(key)) : all;
-      grid.empty();
-      drawn = 0;
-      scroll.scrollTop = 0;
-      /* 每次重新搜尋都重建 observer：上一輪可能已經畫完並把它 disconnect 掉，
-         而 disconnect 過的 observer 再 observe 也不會恢復。 */
-      if (this._io) this._io.disconnect();
-      this._io = new IntersectionObserver((entries) => {
-        if (entries.some((e) => e.isIntersecting)) drawNext();
-      }, { root: scroll, rootMargin: '200px 0px' });
-      drawNext();   // 第一批
-      /* ⚠️ 搜尋結果少於一批時，drawNext 已經把 _io 收掉設成 null，
-         直接 .observe 會炸 "null is not an object"（卡片牆那邊踩過同一個坑）。 */
-      if (this._io) this._io.observe(sentinel);
-    };
-    reset('');
-
-    search.addEventListener('input', () => reset(search.value));
-
-    const btns = contentEl.createDiv('modal-button-container');
-    const resetBtn = btns.createEl('button', { text: t('Reset to default') });
-    resetBtn.onclick = () => { this.close(); this.onReset(); };
-    const cancel = btns.createEl('button', { text: t('Cancel') });
-    cancel.onclick = () => this.close();
-
-    setTimeout(() => search.focus(), 0);
-  }
-  onClose() {
-    if (this._io) { this._io.disconnect(); this._io = null; }   // 不留孤兒 observer
-    this.contentEl.empty();
-  }
-}
+/* 五個對話框（SwapImageModal、FolderSuggest、ConfirmModal、InputModal、IconPickerModal）已搬到 modals.js（2026-11-29）。
+   modals.js 不能反過來 require 這支（會循環依賴），所以它要用的 gallery.js 東西在這裡注入。
+   必須放在這個位置：IMG_EXT 是上方的 const，提早呼叫會撞到 TDZ 而丟 ReferenceError；
+   對話框都是使用者操作時才 new，模組載入到這裡時已經注入完成。
+   allIconIds 留在這支：它的 _iconIdCache／_iconIdSet 也給上方的 iconExists() 用，快取只能有一份。 */
+initModals({ IMG_EXT, isImeKey, allIconIds, setIconCached });
 
 /* ===== View ===== */
 
@@ -1130,6 +763,12 @@ class GalleryView extends ItemView {
        每列右側出現把手，按住上下拖即可排序（見 treereorder.js）。
        與選取模式互斥 —— 兩者都佔用列的右側，也都改寫「點一下列」的意思。 */
     this.folderReorderMode = false;
+    /* 手機排序拖曳進行中（2026-11-24）。桌機的 HTML5 拖放會設 this.drag，
+       refreshViews／syncToFile 看到就先不重畫；手機的把手拖曳走 treereorder.js，
+       以前不會設任何旗標 → 拖到一半被重畫，把手被換掉，拖曳無聲中斷。
+       拖曳中那幾條重畫改成記在 _reorderDeferred，放開後由 endTreeReorder() 補一次。 */
+    this._treeReordering = false;
+    this._reorderDeferred = null;   // { render: true, file: TFile }
     this._tagDirty = true;       // 標籤索引快取失效旗標（buildTagIndex 專用，用完會清掉）
     /* 世代編號：標籤相關資料每變動一次就 +1。
        ⚠️ 不能讓多個快取共用 _tagDirty 這個布林——先跑的那個會把旗標清掉，
@@ -1257,8 +896,13 @@ class GalleryView extends ItemView {
   // 同步定位就會跳到 img/。真正在看的還是那張 Canvas → 這種事件一律略過。
   isCanvasEmbed(file) {
     const ws = this.app.workspace;
-    const leaf = ws.activeLeaf;
-    const view = leaf && leaf.view;
+    /* 2026-11-24：workspace.activeLeaf 已棄用，改用 getActiveViewOfType。
+       這裡要的就是「目前作用中的那個 leaf」（含 Canvas 節點的內嵌 leaf），
+       getActiveViewOfType 讀的正是同一個 leaf，只是多一道型別檢查；
+       Canvas 與內嵌的 Markdown 都是 ItemView 的子類別，所以語意不變。
+       不用 getMostRecentLeaf()：它只看主編輯區，認不出內嵌 leaf。 */
+    const view = ws.getActiveViewOfType(ItemView);
+    const leaf = view && view.leaf;
     const type = view && typeof view.getViewType === 'function' ? view.getViewType() : '';
     // 目前這個分頁本身就是 Canvas，而開的檔又不是這張 Canvas → 是節點內嵌造成的
     if (type === 'canvas') {
@@ -1289,6 +933,11 @@ class GalleryView extends ItemView {
 
   syncToFile(file) {
     if (this.drag) return;                        // 拖曳進行中 → 不重繪，避免中斷拖曳
+    // 手機排序拖曳中 → 先記下最後一個要定位的檔案，放開後再做（見 endTreeReorder）
+    if (this._treeReordering) {
+      this._reorderDeferred = Object.assign(this._reorderDeferred || {}, { file });
+      return;
+    }
     if (this.plugin.state.leftMode === 'tag') return;   // 標籤模式不做資料夾定位
     if (!(file instanceof TFile)) return;
     const curFolder = file.parent && file.parent.path !== '/' ? file.parent.path : '';
@@ -1508,25 +1157,50 @@ class GalleryView extends ItemView {
       m.showAtPosition({ x, y });
       return true;
     };
-    el.addEventListener('contextmenu', (e) => { e.preventDefault(); open(e.clientX, e.clientY, e); });
+    /* 「同一次手勢只開一次選單」（2026-11-24）。
+       Android 的 WebView 長按本身就會送出 contextmenu（iOS 不會），而下面的長按計時器
+       也會開選單 → 同一次長按疊出兩份選單。兩者誰先到不一定（Android 的長按門檻
+       跟我們的 500ms 差不多），所以不是單純擋掉其中一邊，而是共用一個旗標：
+         touching      ＝手指還按著（touchstart → touchend／touchcancel）
+         gestureOpened ＝這次手勢已經開過選單了
+       手指按著時收到 contextmenu：只要這次手勢還沒開過就由它開（順便停掉計時器），
+       開過了就只 preventDefault。
+       桌機右鍵、iPad 觸控板右鍵都沒有 touchstart（touching 是 false）→ 照舊直接開；
+       iOS 長按沒有 contextmenu → 照舊只走計時器。兩者行為一行都沒變。 */
+    let timer = null, sx = 0, sy = 0, touching = false, gestureOpened = false, touchEndAt = 0;
+    // 手指剛放開的一小段時間也算同一次手勢：萬一 contextmenu 晚於 touchend 才到，仍擋得到
+    const inTouch = () => touching || Date.now() - touchEndAt < 600;
+    // 觸控開了選單之後的收尾：震動回饋＋攔掉放開時緊接的 click（避免同時觸發開啟/導覽）
+    const afterTouchOpen = () => {
+      gestureOpened = true;
+      if (navigator.vibrate) { try { navigator.vibrate(15); } catch (er) {} }
+      const kill = (ev) => { ev.stopPropagation(); ev.preventDefault(); el.removeEventListener('click', kill, true); };
+      el.addEventListener('click', kill, true);
+      setTimeout(() => el.removeEventListener('click', kill, true), 700);
+    };
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      if (!inTouch()) { open(e.clientX, e.clientY, e); return; }  // 滑鼠／觸控板右鍵：照舊
+      if (gestureOpened) return;                                  // 計時器已經開過 → 只擋原生選單
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (open(e.clientX, e.clientY, e)) afterTouchOpen();
+    });
     // 手機長按（自製計時器；移動超過門檻或放開即取消）
-    let timer = null, sx = 0, sy = 0;
     el.addEventListener('touchstart', (e) => {
       if (e.touches.length !== 1) return;
+      touching = true;
+      gestureOpened = false;
       const t = e.touches[0]; sx = t.clientX; sy = t.clientY;
       const tgt = e.target;   // 先抓下來：計時器觸發時才讀 e 已經太晚
       timer = setTimeout(() => {
         timer = null;
+        if (gestureOpened) return;   // Android：contextmenu 已經先開過了
         /* ⚠️ 先開選單、再決定震不震（2026-08-18 改）。
            以前是無條件震動 → 容器與子元素各綁一份時（左欄的空白選單 vs 列的選單），
            在列上長按會冒泡觸發兩份計時器，震兩下、還多掛一個攔 click 的 listener
            把下一次點擊吃掉。讓路的那一份 build() 回 null，就該完全不作聲。 */
         if (!open(sx, sy, { target: tgt, touch: true })) return;
-        if (navigator.vibrate) { try { navigator.vibrate(15); } catch (er) {} }
-        // 攔掉這次長按後緊接的 click，避免同時觸發開啟/導覽
-        const kill = (ev) => { ev.stopPropagation(); ev.preventDefault(); el.removeEventListener('click', kill, true); };
-        el.addEventListener('click', kill, true);
-        setTimeout(() => el.removeEventListener('click', kill, true), 700);
+        afterTouchOpen();
       }, 500);
     }, { passive: true });
     const cancel = (e) => {
@@ -1538,8 +1212,10 @@ class GalleryView extends ItemView {
       clearTimeout(timer); timer = null;
     };
     el.addEventListener('touchmove', cancel, { passive: true });
-    el.addEventListener('touchend', () => { if (timer) { clearTimeout(timer); timer = null; } }, { passive: true });
-    el.addEventListener('touchcancel', () => { if (timer) { clearTimeout(timer); timer = null; } }, { passive: true });
+    // 放開／被取消 → 手勢結束（gestureOpened 留到下一次 touchstart 才清；見上方 inTouch）
+    const endTouch = () => { touching = false; touchEndAt = Date.now(); if (timer) { clearTimeout(timer); timer = null; } };
+    el.addEventListener('touchend', endTouch, { passive: true });
+    el.addEventListener('touchcancel', endTouch, { passive: true });
   }
 
   // 新建檔案選單（資料夾 / md / Canvas / Base）
@@ -1630,7 +1306,8 @@ class GalleryView extends ItemView {
       pop.createDiv('gn-more-label').setText(t('Mobile columns'));
       for (const n of [1, 2, 3]) {
         const row = pop.createDiv('gn-more-row');
-        row.createSpan('gn-more-text').setText(t(n + (n === 1 ? ' column' : ' columns')));
+        // ⚠️ 一定要寫字面值 key（2026-11-24 修）：以前組字串成 '2 columns'，字典裡沒有 → 中文介面顯示英文
+        row.createSpan('gn-more-text').setText(n === 1 ? t('1 column') : t('{{n}} columns', { n }));
         const mark = row.createSpan('gn-more-check');
         if ((state.mobileCols || 2) === n) setIcon(mark, 'check');
         row.onclick = () => {
@@ -1835,6 +1512,10 @@ class GalleryView extends ItemView {
     // 定位與內容依序浮現（與標籤／清單浮層同一套；定位必須在內容填完後才做）
     this.placePopover(pop, anchor);
     this.staggerPopContent(pop, ':scope > *');
+    // 鍵盤操作（2026-11-24，桌機限定）：滑桿保有自己的 ←／→，見 wirePopoverKeys
+    if (!document.body.classList.contains('is-mobile')) {
+      this.wirePopoverKeys(pop, anchor, () => this.closeMorePopover(), !!this._kbOpen);
+    }
 
     // 點面板外／按 Esc → 關閉（拖滑桿時不會誤關，因為滑桿在面板內）
     const closer = (e) => {
@@ -1882,6 +1563,10 @@ class GalleryView extends ItemView {
       const folder = this.folderAt(this.path);
       if (!folder) return;
       e.preventDefault();
+      /* ⚠️ 手機不開（2026-11-24）。上面說「手機刻意不掛長按」，但 Android 的 WebView
+         長按本身就會送 contextmenu，以前照樣在這裡開出選單 —— 實際行為跟註解不一致。
+         preventDefault 照舊（以前開選單時也有擋原生選單），只是不再開我們的。 */
+      if (document.body.classList.contains('is-mobile')) return;
       this.newFileMenu(folder, e);
     });
   }
@@ -1897,11 +1582,28 @@ class GalleryView extends ItemView {
     else menu.showAtPosition({ x: 0, y: 0 });
   }
 
+  /* 「在此新建」的按鈕版：共用的清單浮層（與排序、版面同一種外觀與行為）。
+     兩個入口共用這一支（2026-11-21）：桌機是牆內表頭的按鈕、手機是底部工具列的按鈕。
+     牆面空白處右鍵仍走上面的原生 Menu（newFileMenu）—— 那裡沒有錨點按鈕可以對齊，
+     而且右鍵跳原生選單本來就是使用者的預期。 */
+  openCreatePopover(anchor, folder) {
+    if (!folder) return;
+    this.openListPopover(anchor, [
+      { icon: 'folder-plus', label: t('Folder'), onClick: () => this.newFolder(folder) },
+      null,
+      { icon: 'file-text', label: t('Note'), onClick: () => this.newFile(folder, 'md', '') },
+      { icon: 'layout-dashboard', label: t('Canvas'), onClick: () => this.newFile(folder, 'canvas', '{}') },
+      { icon: 'database', label: t('Base'), onClick: () => this.newFile(folder, 'base', 'views:\n  - type: table\n    name: Table\n') },
+    ]);
+  }
+
   // 新增資料夾（先問名稱）
   newFolder(parentFolder) {
     new InputModal(this.app, t('New folder'), '', async (name) => {
       const dir = !parentFolder || parentFolder.path === '/' ? '' : parentFolder.path + '/';
-      const path = dir + name;
+      /* 2026-11-24：使用者輸入的名稱要過一次 normalizePath（上架規範）——
+         會收掉多餘的斜線、前後空白與不同平台的分隔符號，存在檢查與建立用的是同一個路徑。 */
+      const path = normalizePath(dir + name);
       if (this.app.vault.getAbstractFileByPath(path)) { new Notice(t('A folder with that name already exists')); return; }
       try {
         await this.app.vault.createFolder(path);
@@ -1984,10 +1686,19 @@ class GalleryView extends ItemView {
         nameEl.setText(orig);                    // 取消：復原名稱
       }
     };
+    /* 桌機鍵盤（2026-11-24）：用 Enter／Esc 結束改名、而輸入框被拿掉（取消或名稱沒變）時，
+       焦點會掉到 body → 還給這一列，鍵盤使用者才能繼續用方向鍵。
+       有真的改名的話輸入框會留到整頁重畫，由 renderInner 的 restoreTreeFocus 接手。
+       只在按鍵路徑做：失焦提交（點了別的地方）不能把焦點搶回來。 */
+    const backToRow = () => {
+      if (input.isConnected || document.body.classList.contains('is-mobile')) return;
+      const row = nameEl.closest(TREE_KB_SEL);
+      if (row) row.focus({ preventScroll: true });
+    };
     input.addEventListener('keydown', (e) => {
       if (isImeKey(e)) return;   // 組字中的 Enter／Esc 是給輸入法的
-      if (e.key === 'Enter') { e.preventDefault(); finish(true); }
-      else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+      if (e.key === 'Enter') { e.preventDefault(); finish(true); backToRow(); }
+      else if (e.key === 'Escape') { e.preventDefault(); finish(false); backToRow(); }
     });
     /* 失焦＝提交，但只限輸入框還在畫面上的時候（2026-09-30）。
        改名途中整棵樹被重畫（同步進檔、別台裝置的設定進來…）會把輸入框從 DOM 拔掉，
@@ -2045,13 +1756,83 @@ class GalleryView extends ItemView {
   // 刪除（移到垃圾桶，依 Obsidian 設定），先跳確認框
   // 這則筆記引用的附件（非 md：圖片/PDF/影音…），且**沒有被其他筆記引用**（孤兒）。
   // 刪筆記時這些附件會變成沒人用的檔案 → 給使用者選擇一併移到垃圾桶。
-  orphanAttachmentsOf(file) {
+  /* 「誰引用了這個附件」的完整索引（2026-11-24）。刪筆記時判斷附件是不是孤兒用。
+     只看 resolvedLinks 不夠，會把還在用的圖當孤兒刪掉：
+       • 本外掛自己認得的封面寫法 `cover: img/x.jpg`（frontmatter 純路徑，見 coverResolve）
+         不是連結語法，Obsidian 不會放進 resolvedLinks。→ 另外掃每篇筆記的 frontmatter.cover。
+       • Canvas：查過 Obsidian 1.15.1 的程式，Canvas 核心外掛啟用時會在
+         metadataCache.linkUpdaters.canvas 註冊，並把 file 節點、群組背景、文字節點的連結
+         送進 resolvedLinks，此時不必重掃；但 Canvas 核心外掛關閉時就完全沒有 →
+         只有在沒有 linkUpdaters.canvas 時才自己讀 .canvas 檔。
+     整份只建一次（O(全 vault)），之後每個附件都是 O(1) 查詢，不會每個附件重掃一次。
+     uncertain = 有無法確定的情況（筆記還沒建好 metadata、canvas 讀不出來）→ 對話框預設不勾。 */
+  async buildAttachmentRefIndex() {
+    const app = this.app, mc = app.metadataCache;
+    const back = buildBacklinkIndex(mc);
+    let uncertain = false;
+    const add = (tgt, src) => {
+      if (!tgt || !src || tgt === src) return;
+      let s = back.get(tgt);
+      if (!s) { s = new Set(); back.set(tgt, s); }
+      s.add(src);
+    };
+    // ① frontmatter.cover 純路徑。cover 不存在時 coverResolve 會退回內文第一張嵌入圖，
+    //    那種已經在 resolvedLinks 裡，所以只處理「真的有寫 cover」的筆記。
+    for (const f of app.vault.getMarkdownFiles()) {
+      const cache = mc.getFileCache(f);
+      if (!cache) { uncertain = true; continue; }     // 還沒索引完，不知道它引用了什麼
+      const fm = cache.frontmatter;
+      if (!fm || fm.cover == null) continue;
+      try {
+        const r = coverResolve(app, cache, f.path);
+        if (r && r.file) add(r.file.path, f.path);
+      } catch (e) { uncertain = true; }
+    }
+    // ② Canvas（僅在 metadataCache 沒涵蓋時）
+    if (!(mc.linkUpdaters && mc.linkUpdaters.canvas)) {
+      const resolve = (lp, from) => {
+        const s = String(lp || '').split('#')[0].split('|')[0].trim();
+        if (!s) return null;
+        const direct = app.vault.getAbstractFileByPath(s);
+        if (direct instanceof TFile) return direct;
+        const f = mc.getFirstLinkpathDest(s, from);
+        return f instanceof TFile ? f : null;
+      };
+      for (const cf of app.vault.getFiles()) {
+        if (cf.extension !== 'canvas') continue;
+        try {
+          const raw = await app.vault.cachedRead(cf);
+          if (!raw || !raw.trim()) continue;
+          const data = JSON.parse(raw);
+          for (const n of (data && Array.isArray(data.nodes) ? data.nodes : [])) {
+            if (!n) continue;
+            if (n.type === 'file' && n.file) { const f = resolve(n.file, cf.path); if (f) add(f.path, cf.path); }
+            else if (n.type === 'group' && n.background) { const f = resolve(n.background, cf.path); if (f) add(f.path, cf.path); }
+            else if (n.type === 'text' && n.text) {
+              // 文字節點裡的 [[...]] / ![[...]] / ](path)
+              const txt = String(n.text);
+              for (const m of txt.matchAll(/\[\[([^\]]+)\]\]/g)) { const f = resolve(m[1], cf.path); if (f) add(f.path, cf.path); }
+              for (const m of txt.matchAll(/\]\(([^)\s]+)\)/g)) {
+                let p = m[1]; try { p = decodeURI(p); } catch (e) {}
+                if (/^[a-z][a-z0-9+.-]*:/i.test(p)) continue;   // 外部網址
+                const f = resolve(p, cf.path); if (f) add(f.path, cf.path);
+              }
+            }
+          }
+        } catch (e) { uncertain = true; }
+      }
+    }
+    return { back, uncertain };
+  }
+
+  orphanAttachmentsOf(file, refs) {
     if (!(file instanceof TFile) || file.extension !== 'md') return [];
     const mc = this.app.metadataCache;
     const cache = mc.getFileCache(file);
     if (!cache) return [];
     const raws = [...(cache.embeds || []), ...(cache.links || [])];
-    const back = buildBacklinkIndex(mc);   // 一次建表，取代迴圈內的全 vault 掃描
+    // 一次建表，取代迴圈內的全 vault 掃描；有傳 refs（含封面與 canvas 引用）就用它
+    const back = refs ? refs.back : buildBacklinkIndex(mc);
     const seen = new Set();
     const out = [];
     for (const r of raws) {
@@ -2071,9 +1852,10 @@ class GalleryView extends ItemView {
 
   // 批次版孤兒判定（2026-07-20）：一次刪多個筆記時，附件只要「所有引用它的筆記都在刪除清單內」
   // 就算孤兒——單筆版的 orphanAttachmentsOf 會把「被另一個也要刪的筆記引用」誤判成非孤兒。
-  orphanAttachmentsOfMany(paths) {
+  orphanAttachmentsOfMany(paths, refs) {
     const mc = this.app.metadataCache;
-    const back = buildBacklinkIndex(mc);   // 一次建表，取代 candidate 迴圈內的全 vault 掃描
+    // 一次建表，取代 candidate 迴圈內的全 vault 掃描；有傳 refs（含封面與 canvas 引用）就用它
+    const back = refs ? refs.back : buildBacklinkIndex(mc);
     const delSet = new Set(paths);
     const candidates = new Set();   // 被刪筆記引用到的非 md 附件路徑
     const byPath = new Map();
@@ -2103,16 +1885,33 @@ class GalleryView extends ItemView {
     return out;
   }
 
-  confirmDelete(item) {
+  /* 附件孤兒判定的共用流程（2026-11-24）：先用 resolvedLinks 粗篩，
+     有候選才建完整索引（封面純路徑＋canvas）再篩一次——大多數刪除根本沒有附件，不必付全 vault 掃描。
+     回傳 { orphans, uncertain }；uncertain 時對話框預設不勾，由使用者自己決定。 */
+  async collectOrphans(pick) {
+    const prelim = pick(null);
+    if (!prelim.length) return { orphans: [], uncertain: false };
+    try {
+      const refs = await this.buildAttachmentRefIndex();
+      return { orphans: pick(refs), uncertain: refs.uncertain };
+    } catch (e) {
+      return { orphans: prelim, uncertain: true };
+    }
+  }
+
+  async confirmDelete(item) {
     const isFolder = item instanceof TFolder;
     const msg = isFolder
       ? t('Delete folder "{{name}}" and all its contents? (moves to trash)', { name: item.name })
       : t('Delete "{{name}}"? (moves to trash)', { name: item.name });
-    const orphans = isFolder ? [] : this.orphanAttachmentsOf(item);
+    const { orphans, uncertain } = isFolder
+      ? { orphans: [], uncertain: false }
+      : await this.collectOrphans((refs) => this.orphanAttachmentsOf(item, refs));
     const extra = orphans.length ? {
-      label: t('Also delete {{n}} attachment(s) not referenced by any other note', { n: orphans.length }),
+      label: t('Also delete {{n}} attachment(s) not referenced by any other note', { n: orphans.length })
+        + (uncertain ? ' ' + t('(some references could not be verified)') : ''),
       items: orphans.map((f) => f.path),
-      checked: true,
+      checked: !uncertain,
     } : null;
     new ConfirmModal(this.app, msg, async (withExtra) => {
       try {
@@ -2288,8 +2087,8 @@ class GalleryView extends ItemView {
       const cp = key && CARD_PALETTE_BY_KEY[key];
       for (const el of els) {
         el.toggleClass('gn-card-colored', !!cp);
-        if (cp) { el.style.background = cp.bg; el.style.setProperty('--gn-card-fg', cp.fg); }
-        else { el.style.background = ''; el.style.removeProperty('--gn-card-fg'); }
+        if (cp) applyCardColor(el, cp);
+        else { el.style.background = ''; el.style.removeProperty('--gn-card-tone'); el.style.removeProperty('--gn-card-ink'); }
       }
     } else {
       this.render();
@@ -2509,8 +2308,18 @@ class GalleryView extends ItemView {
     const pdfjs = await this.plugin.ensurePdfJs();
     if (!pdfjs || !pdfjs.getDocument) return null;
     let doc = null;
+    const PDF_THUMB_MAX = 60;   // 約 12–36 MB 上限（說明見下方 cache.set 處）
+    const evict = () => {
+      while (cache.size >= PDF_THUMB_MAX) {
+        const oldest = cache.keys().next().value;
+        if (oldest === undefined) break;
+        cache.delete(oldest);
+      }
+    };
+    let readOk = false;   // 讀檔本身失敗（例如 iCloud 檔案還沒下載）是暫時性的，不記負記錄
     try {
       const buf = await this.app.vault.readBinary(file);
+      readOk = true;
       doc = await pdfjs.getDocument({ data: new Uint8Array(buf) }).promise;
       const page = await doc.getPage(1);
       const base = page.getViewport({ scale: 1 });
@@ -2525,15 +2334,18 @@ class GalleryView extends ItemView {
             這個 Map 掛在 plugin 上（不是 view），onClose / onunload 都不會清 ——
             瀏覽一個 200 個 PDF 的資料夾就是 50–120 MB 常駐字串，直到 Obsidian 重啟。
             Map 保有插入順序，取第一個 key 就是最舊的那筆（近似 LRU 的 FIFO）。 */
-      const PDF_THUMB_MAX = 60;   // 約 12–36 MB 上限
-      while (cache.size >= PDF_THUMB_MAX) {
-        const oldest = cache.keys().next().value;
-        if (oldest === undefined) break;
-        cache.delete(oldest);
-      }
+      evict();
       cache.set(key, dataUrl);
       return dataUrl;
-    } catch (e) { return null; /* 保留圖示 */ }
+    } catch (e) {
+      /* 解析／渲染失敗 → 記一筆負記錄（值為 null，key 同樣是「路徑:修改時間」）（2026-11-24）。
+         以前什麼都不記，壞掉或加密的 PDF 每次捲進畫面都重讀整份檔案再失敗一次；
+         記下來之後 loadPdfThumb 開頭的 cache.has(key) 會命中、走 dropLateFlag()。
+         檔案被修改（mtime 變）就是新的 key，會重試；重開 Obsidian 也會重試（只存在記憶體）。
+         上面 pdfjs 本身載入失敗的 return null、以及 readBinary 失敗，刻意**不**記：那不是這個檔案的問題。 */
+      if (readOk) { evict(); cache.set(key, null); }
+      return null; /* 保留圖示 */
+    }
     finally { try { if (doc) doc.destroy(); } catch (e) {} }
   }
 
@@ -2579,25 +2391,98 @@ class GalleryView extends ItemView {
      ⚠️ 沒有縮圖時**不先塞原圖再替換**——那樣峰值記憶體跟完全沒做縮圖一樣
         （見 thumbs.js 設計說明 2）。寧可先留白，縮圖好了再填。 */
   setCardImage(img, it) {
-    const file = it.file;
+    const thumbs = this.plugin.thumbs;
     const useOriginal = () => {
       this.applyDim(img, it);
       img.src = it.src;
     };
-    // 非圖片檔（md 的封面 / og 圖）與小圖、GIF、SVG：本來就不貴，直接用原圖
-    if (!it.isImg || this.plugin.thumbs.shouldSkip(file)) { useOriginal(); return; }
+    /* 縮圖的來源檔（2026-11-16 起筆記封面也走縮圖）：
+         • 圖片卡 → 卡片本身的檔案
+         • 筆記卡 → 封面指向的 vault 圖檔（frontmatter cover／內文第一張圖）
+           以前筆記卡一律直接載原圖：88px 寬的封面照樣把 2536px 的原圖整張解碼。
+       外部網址的封面沒有檔案可縮 → null → 用原圖。
+       （連結筆記的 og 預覽圖不走這裡，見 loadLinkPreview。） */
+    let file = it.file;
+    if (!it.isImg) {
+      file = coverFileFor(this.app, it.file, false);
+      /* 快取裡的封面檔要跟這張卡的 it.src 是同一個檔才用。
+         it.src 在項目建立後就凍結，中途封面若被改掉，兩者會指向不同的圖。
+         比對時去掉 ?mtime：圖檔本身被修改過只是 mtime 不同，仍是同一個檔。 */
+      if (file && String(this.app.vault.getResourcePath(file)).split('?')[0] !== String(it.src || '').split('?')[0]) file = null;
+    }
+    // 沒有可縮的檔案、小圖、GIF、SVG、非點陣圖：本來就不貴（或不能縮），直接用原圖
+    if (!file || !thumbs || thumbs.shouldSkip(file)) { useOriginal(); return; }
 
-    const ready = this.plugin.thumbs.urlFor(file);
+    const ready = thumbs.urlFor(file);
     if (ready) { this.applyDim(img, it); img.src = ready; return; }
 
     // 先用長寬比佔好高度（若已知），避免縮圖填入時整牆重排
     this.applyDim(img, it);
     img.addClass('gn-img-pending');
-    this.plugin.thumbs.request(file, (url) => {
+    const fill = (url) => {
       if (!img.isConnected) return;                 // 已經捲走 / 重畫過了
       img.removeClass('gn-img-pending');
       img.src = url || it.src;                      // 做不出縮圖 → 退回原圖
-    });
+    };
+    if (it.isImg) {
+      /* 排隊中被丟掉（另一個面板換資料夾、或卸載別張卡時 cancel 到同一個路徑）→
+         這張圖還在畫面上就直接重排。圖片卡本來就是建卡當下就排，不經過觀察器（2026-11-24） */
+      const onThumb = (url) => {
+        if (url === THUMB_DROPPED) { if (img.isConnected) thumbs.request(file, onThumb); return; }
+        fill(url);
+      };
+      thumbs.request(file, onThumb);
+      return;
+    }
+
+    /* 筆記封面：卡片捲進視野才排進縮圖佇列（與內文預覽、og 圖、PDF 縮圖共用 _ogObserver）。
+       ⚠️ 不能建卡當下就排：分批渲染一次建 40（手機）／120（桌機）張卡，縮圖佇列是 LIFO，
+          最先建的＝畫面最上方的封面反而排在最後才做，首屏要等整批做完才出來。
+       排進佇列的卡片登記在 _coverWaits：卸載時才知道能不能取消（見 unregisterCard）。 */
+    const card = img.closest('.gn-card');
+    const path = file.path;
+    const go = () => {
+      if (!img.isConnected) return;
+      if (card) {
+        const w = this._coverWaits || (this._coverWaits = new Map());
+        let set = w.get(path);
+        if (!set) { set = new Set(); w.set(path, set); }
+        set.add(card);
+        card._coverWaitPath = path;
+      }
+      thumbs.request(file, (url) => {
+        if (card) this.dropCoverWait(card);
+        /* 排隊中被丟掉（2026-11-24，見 thumbs.js dropPending）：卡片還在畫面上 →
+           放回觀察器，捲到時再排（比照 requeueLazy）；已經被換掉就什麼都不做。 */
+        if (url === THUMB_DROPPED) {
+          if (!img.isConnected) return;
+          if (card && this._ogObserver) {
+            card._coverThumbGo = go;
+            try { this._ogObserver.observe(card); } catch (e) {}
+          } else go();
+          return;
+        }
+        fill(url);
+      });
+    };
+    if (card && this._ogObserver) card._coverThumbGo = go;   // makeCard 會把卡片掛上觀察器
+    else go();
+  }
+
+  /* 卡片不再等它的封面縮圖（縮圖到了、或卡片被卸載）。回傳原本在等的圖檔路徑。 */
+  dropCoverWait(card) {
+    const p = card && card._coverWaitPath;
+    if (!p) return null;
+    card._coverWaitPath = null;
+    const set = this._coverWaits && this._coverWaits.get(p);
+    if (set) { set.delete(card); if (!set.size) this._coverWaits.delete(p); }
+    return p;
+  }
+
+  /* 還有筆記卡在等這張圖的縮圖嗎（取消前要先問：同一張圖可能是好幾則筆記的封面）。 */
+  coverWaiting(path) {
+    const set = this._coverWaits && this._coverWaits.get(path);
+    return !!(set && set.size);
   }
 
   applyDim(img, itOrKey) {
@@ -2690,6 +2575,10 @@ class GalleryView extends ItemView {
           return;   // 查過確定「這頁就是沒有 og:image」→ 不重抓（刻意設計，非失敗）
         }
       }
+      /* 隱私開關（2026-11-24）：「卡片牆自動抓取連結預覽圖」關閉時，到這裡為止都只用本機快取，
+         不發任何網路請求。已經快取的圖在上面就顯示了，關掉不會讓它們消失。
+         這個開關與「連結卡片」無關——以前沒有任何方法能讓卡片牆不連網。 */
+      if (plugin.state && plugin.state.fetchLinkPreviewImages === false) { dropLateFlag(); return; }
       if (!card.isConnected) return;   // 排隊前先確認卡片還在畫面上
       /* 網路段受併發閘管制（桌機 3／手機 2）＋ per-path 去重：
          以前一屏 20–40 張無封面的連結筆記會各自起跑，數十個 requestUrl 互搶頻寬。 */
@@ -2727,19 +2616,45 @@ class GalleryView extends ItemView {
       // 下載圖片位元組 → 存進 og-cache/
       const ir = await withTimeout(requestUrl({ url: imgUrl, method: 'GET', throw: false }));
       if (!ir || !ir.arrayBuffer || ir.arrayBuffer.byteLength < 64) return fail();
+      /* 確認拿到的真的是圖（2026-11-24）。以前只看長度 ≥ 64 bytes：
+         404／403 的 HTML 錯誤頁、CDN 的登入牆也會被當成圖片永久存進 og-cache，
+         卡片顯示破圖、而且因為有快取記錄永遠不會重抓。
+         條件：HTTP 200，且 content-type 是 image/*，或檔頭能被 dims.js 認出是圖片
+         （有些 CDN 回 application/octet-stream，靠檔頭判斷）。不通過走 fail() 的短期負記錄。 */
+      if (ir.status !== 200) return fail();
+      const ctype = String((ir.headers && (ir.headers['content-type'] || ir.headers['Content-Type'])) || '').toLowerCase();
+      if (!ctype.startsWith('image/') && !imageSizeFromBytes(ir.arrayBuffer)) return fail();
 
       let bytes = ir.arrayBuffer;
       const extM = imgUrl.split('?')[0].match(/\.(jpe?g|png|gif|webp|avif)$/i);
       let ext = extM ? extM[1].toLowerCase().replace('jpeg', 'jpg') : 'jpg';
       /* 卡片最寬約 300px，但 og:image 常是 1200×630 以上的原圖，過去原封不動落地
-         → og-cache 實測長到 70MB。比照 linkcard 的做法縮到 640px 再存（同一支函式）。 */
-      if (bytes.byteLength > OG_MAX_IMAGE_BYTES) {
+         → og-cache 實測長到 70MB。比照 linkcard 的做法縮小再存（同一支函式）。
+         規則見檔案開頭「og-cache 治理」：超過 300KB 或長邊超過 OG_MAX_EDGE 就縮。
+         尺寸只讀檔頭（位元組本來就在手上），不為了判斷多解碼一次；讀不出來＝只看大小。
+         GIF 縮完會變成靜態 JPEG（取第一格）、PNG 的透明會沒有 —— 與舊規則相同的既有行為。
+         縮圖失敗（回 null 或丟例外）一律用原始位元組落地。 */
+      if (exceedsImageBudget(bytes.byteLength, imageSizeFromBytes(bytes), OG_MAX_IMAGE_BYTES, OG_MAX_EDGE)) {
         const mime = String(ir.headers?.['content-type'] || ir.headers?.['Content-Type'] || 'image/jpeg').split(';')[0];
-        const small = await downscaleBytes(bytes, mime, OG_DOWNSCALE_WIDTH, 0.82);
+        let small = null;
+        try { small = await downscaleBytes(bytes, mime, OG_DOWNSCALE_WIDTH, 0.82, OG_MAX_EDGE); } catch (e) {}
         if (small) { bytes = small.bytes; ext = small.ext; }
       }
 
-      const fname = hashStr(file.path) + '.' + ext;
+      /* 檔名（2026-11-24 改）：以前是 hashStr(筆記路徑)。改名只搬索引、不改圖檔名，
+         之後又有新筆記用到同一個舊路徑（例如又一篇 Untitled.md）就寫到同一個檔名，
+         把改名後那篇的預覽圖蓋掉。現在：
+           • 網址一起納入雜湊，改用 64 位元的 hash64（與 thumbs.js 同一支）；
+           • 寫入前再確認索引裡沒有「別的筆記」指向同一檔名，有就加序號。
+         既有的快取不受影響：索引存的是實際檔名，舊項目照舊讀得到，不會被重抓。 */
+      const base = hash64(file.path + '\n' + url);
+      const usedByOthers = new Set();
+      for (const k of Object.keys(idx)) {
+        if (k !== file.path && idx[k] && idx[k].file) usedByOthers.add(idx[k].file);
+      }
+      let fname = base + '.' + ext;
+      for (let n = 2; usedByOthers.has(fname) && n < 100; n++) fname = base + '-' + n + '.' + ext;
+      if (usedByOthers.has(fname)) return fail();
       if (!(await a.exists(dir))) await a.mkdir(dir);
       await a.writeBinary(dir + '/' + fname, bytes);
       idx[file.path] = { url, file: fname, ts: Date.now() };
@@ -2813,6 +2728,15 @@ class GalleryView extends ItemView {
         chip.toggleClass('gn-more-chip-on', this._tagFilter.has(it.tag));
         this.rerenderMain();   // 只重畫卡片牆，面板留著繼續點
       };
+      /* 鍵盤（2026-11-24，桌機）：Enter／空白＝點一下。點完會 rerenderMain 整面重建，
+         這顆晶片也被換掉 → 用 data-gn-tag 找回新的同一顆，焦點才不會掉。
+         aria-pressed：晶片是開關（選中＝篩選中）。 */
+      if (!document.body.classList.contains('is-mobile')) {
+        chip.dataset.gnTag = it.tag;
+        chip.setAttr('aria-pressed', String(chip.hasClass('gn-more-chip-on')));
+        this.wireKeyButton(chip, () => this._main && Array.from(this._main.querySelectorAll('.gn-tagbar .gn-more-chip'))
+          .find((c) => c.dataset.gnTag === it.tag));
+      }
 
       /* 右鍵（手機長按）→ 改名 / 刪除。
          沿用標籤樹那一套 renameTag / deleteTag —— 它們會同時處理
@@ -2855,8 +2779,10 @@ class GalleryView extends ItemView {
       this.treeScrollStore()[this.treeScrollKey()] = this._treeScroll.scrollTop;   // 清空前先記住
       this._treeScrollLock = true;
       const before = this.treeSnapshot();   // 動畫：重建前先記位置
+      const focusKey = this.treeFocusKey(); // 鍵盤：焦點在樹裡 → 重建後還給同一列
       this._treeScroll.empty();
       this._buildTree();   // 內部結尾會 restoreTreeScroll() 並解鎖
+      this.restoreTreeFocus(focusKey);
       this.treePlay(before);               // 動畫：把新舊位置差補成滑動
     } else { this.render(); }
   }
@@ -2929,6 +2855,126 @@ class GalleryView extends ItemView {
           { duration: DUR, easing: EASE });
       }
     }
+  }
+
+  /* ===== 左樹的鍵盤操作（2026-11-24，桌機限定）=====
+     roving tabindex：整棵樹只有一列 tabindex=0（目前選取的資料夾；沒有就第一列），
+     其餘 -1 → Tab 一次就進樹、再 Tab 一次就離開，不必按過幾百列。
+     列的集合＝根目錄列＋所有資料夾列（TREE_KB_SEL）；最愛與標籤樹這次沒有納入。
+
+     按鍵（焦點在某一列時）：
+       ↑／↓        上一列／下一列（只在看得到的列之間：收合的子資料夾本來就不在 DOM 裡）
+       →           收合中 → 展開；已展開 → 移到第一個子列
+       ←           展開中 → 收合；已收合或沒有子列 → 移到父列（第一層的父列是根目錄列）
+       Home／End   第一列／最後一列
+       空白鍵      開啟資料夾（與沒按修飾鍵的點擊同一條路徑）
+       Enter       改名 —— 刻意保留：列上原本就有「Enter＝原地改名（macOS Finder 風格）」，
+                   點擊選取後還會特地把焦點給該列「讓 Enter 能改名」，這是既有的設計，不是意外。
+                   根目錄列不能改名，Enter 在它身上＝開啟。
+       F2          改名（Windows／多數檔案總管的慣例，跟 Enter 同一件事）
+     不攔截的情況：改名輸入框裡的按鍵（target 不是列本身）、排序模式、多選模式、
+       輸入法選字中、有按 Cmd／Ctrl／Alt（留給 Obsidian 與系統的快捷鍵）。 */
+  treeKbRows() {
+    return this._treeScroll ? Array.from(this._treeScroll.querySelectorAll(TREE_KB_SEL)) : [];
+  }
+  // 列的身分：根目錄列用 '/'（資料夾路徑不會是 '/'），其餘用路徑
+  treeKbKey(el) { return el.dataset.gnRoot ? '/' : el.dataset.path; }
+  setTreeRoving(el) {
+    for (const r of this.treeKbRows()) r.tabIndex = r === el ? 0 : -1;
+  }
+  syncTreeRoving() {
+    const rows = this.treeKbRows();
+    if (!rows.length) return;
+    this.setTreeRoving(rows.find((r) => r.hasClass('gn-tsel')) || rows[0]);
+  }
+  /* 焦點目前在樹的哪一列（不在樹裡回 null）。重畫前呼叫，重畫後交給 restoreTreeFocus。
+     焦點在列裡的改名輸入框也算那一列：改名送出會整頁重畫，送出後焦點要回到樹上。
+     手機一律回 null —— 手機不做鍵盤導覽，重畫後也不去動焦點。 */
+  treeFocusKey() {
+    if (document.body.classList.contains('is-mobile')) return null;
+    const ts = this._treeScroll;
+    if (!ts || !ts.isConnected) return null;
+    const a = (ts.doc || document).activeElement;
+    if (!a || !ts.contains(a)) return null;
+    const row = a.closest && a.closest(TREE_KB_SEL);
+    return row ? this.treeKbKey(row) : null;
+  }
+  /* 把焦點還給同一列；那一列已經不在了（改名、刪除、被收合）就給 roving 的那一列，
+     總之不讓焦點掉到 body 上。preventScroll：捲動位置交給 restoreTreeScroll，不要搶。 */
+  restoreTreeFocus(key) {
+    if (key == null) return;
+    const rows = this.treeKbRows();
+    const el = rows.find((r) => this.treeKbKey(r) === key) || rows.find((r) => r.tabIndex === 0);
+    if (!el) return;
+    this.setTreeRoving(el);
+    try { el.focus({ preventScroll: true }); } catch (e) {}
+  }
+  onTreeKey(e) {
+    if (isImeKey(e)) return;
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const row = e.target;
+    if (!row || !row.matches || !row.matches(TREE_KB_SEL)) return;   // 改名輸入框等子元素：不攔
+    if (this.folderReorderMode || this.folderSelMode) return;          // 這兩個模式有自己的操作方式
+    if (this.plugin.state.leftMode === 'tag') return;
+    const rows = this.treeKbRows();
+    const i = rows.indexOf(row);
+    if (i < 0) return;
+    const isRoot = !!row.dataset.gnRoot;
+    const path = isRoot ? '' : row.dataset.path;
+    const go = (el) => {
+      if (!el) return;
+      this.setTreeRoving(el);
+      el.focus({ preventScroll: true });
+      el.scrollIntoView({ block: 'nearest' });
+    };
+    switch (e.key) {
+      case 'ArrowDown': go(rows[i + 1]); break;
+      case 'ArrowUp': go(rows[i - 1]); break;
+      case 'Home': go(rows[0]); break;
+      case 'End': go(rows[rows.length - 1]); break;
+      case 'ArrowRight': {
+        if (isRoot) { go(rows[i + 1]); break; }               // 根目錄永遠是展開的
+        if (!row.hasClass('gn-thaskids')) break;
+        if (!row.hasClass('gn-topen')) { this.toggleExpand(path); break; }   // refreshTree 會把焦點還回這一列
+        const next = rows[i + 1];
+        if (next && !next.dataset.gnRoot && next.dataset.path.startsWith(path + '/')) go(next);
+        break;
+      }
+      case 'ArrowLeft': {
+        if (isRoot) break;
+        if (row.hasClass('gn-thaskids') && row.hasClass('gn-topen')) { this.toggleExpand(path); break; }
+        const cut = path.lastIndexOf('/');
+        const parent = cut < 0 ? '' : path.slice(0, cut);
+        go(parent
+          ? rows.find((r) => !r.dataset.gnRoot && r.dataset.path === parent)
+          : rows.find((r) => r.dataset.gnRoot));
+        break;
+      }
+      case ' ':
+        this.openTreeRow(row);
+        break;
+      case 'Enter':
+        if (!isRoot) return;   // 資料夾列：交給列自己的 onkeydown（改名），這裡不擋也不重複處理
+        this.openTreeRow(row);
+        break;
+      case 'F2': {
+        if (isRoot) break;
+        const f = this.app.vault.getAbstractFileByPath(path);
+        const nameEl = row.querySelector('.gn-tname');
+        if (f instanceof TFolder && nameEl) this.inlineRenameFolder(f, nameEl);
+        break;
+      }
+      default:
+        return;
+    }
+    e.preventDefault();
+  }
+  /* 鍵盤「開啟資料夾」：與沒按修飾鍵的點擊同一個結果（離開多選 → 導覽）。
+     navigate() 會整頁重畫，焦點由 renderInner 的 treeFocusKey／restoreTreeFocus 還回這一列。 */
+  openTreeRow(row) {
+    if (row.dataset.gnRoot) { this.navigate(''); return; }
+    if (this.selFolders.size) this.clearFolderSel();
+    this.navigate(row.dataset.path);
   }
 
   toggleExpand(path) {
@@ -3109,6 +3155,98 @@ class GalleryView extends ItemView {
     return btn;
   }
 
+  /* 鍵盤可及性（工具列與牆內表頭共用）：.gn-btn 是 div，預設不可 focus →
+     補上 button 語意與 Enter／空白鍵觸發。不可用的鈕（aria-disabled）不進 Tab 順序。
+     ⚠️ 每顆按鈕只能呼叫一次：監聽器直接掛在元素上，重複呼叫會疊加成按一次觸發兩次。
+        目前兩個呼叫端的按鈕都是每次重畫時新建的元素，所以不會重複。 */
+  /* 2026-11-24 補：
+       • this._kbOpen —— 觸發 click 的這一刻設為 true，浮層（openListPopover／openMorePopover）
+         據此判斷「是鍵盤打開的」才把焦點移進去；滑鼠打開時不搶焦點，手感不變。
+       • refind（可省略）—— 按下去之後元素若被重畫掉（例如標籤晶片會觸發 rerenderMain），
+         用它找回新建的同一顆並把焦點還回去，鍵盤使用者才不會每按一次就掉回頁首。
+       • 只認元素自己身上的按鍵（e.target === el），裡面若有輸入框不會被攔。 */
+  wireKeyButton(el, refind) {
+    if (!el || el.getAttr('aria-disabled') === 'true') return;
+    el.setAttr('tabindex', '0');
+    el.setAttr('role', 'button');
+    el.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (e.target !== el || isImeKey(e)) return;
+      e.preventDefault();
+      this._kbOpen = true;
+      try { el.click(); } finally { this._kbOpen = false; }
+      if (refind && !el.isConnected) {
+        const next = refind();
+        if (next && next.isConnected) next.focus({ preventScroll: true });
+      }
+    });
+  }
+
+  /* 浮層的鍵盤操作（2026-11-24，桌機限定；手機不呼叫）。
+     openListPopover 與 openMorePopover 共用：
+       ↑／↓ 在列（與「更多」面板裡的滑桿）之間移動；Home／End 到頭尾
+       Enter／空白 觸發目前這一列；Esc 關閉並把焦點還給錨點；Tab 關閉（焦點從錨點繼續往下走）
+     focusFirst：是鍵盤打開的（wireKeyButton 設的 _kbOpen）才把焦點移到第一項 ——
+       滑鼠打開時不搶焦點，維持原本的手感。
+     ⚠️ 滑桿：←／→、Home／End、PageUp／PageDown 都留給它自己調數值；
+        只有 ↑／↓ 被拿來在項目之間移動（否則焦點一進滑桿就出不來，Tab 又會關掉面板）。 */
+  wirePopoverKeys(pop, anchor, close, focusFirst) {
+    pop.setAttr('role', 'menu');
+    for (const r of pop.querySelectorAll('.gn-more-row')) {
+      r.setAttr('role', 'menuitem');
+      r.setAttr('tabindex', '-1');
+    }
+    const items = () => Array.from(pop.querySelectorAll('.gn-more-row, input'))
+      .filter((el) => !el.disabled);
+    const backToAnchor = () => { if (anchor && anchor.isConnected) anchor.focus({ preventScroll: true }); };
+    pop.addEventListener('keydown', (e) => {
+      if (isImeKey(e)) return;
+      const list = items();
+      const cur = list.indexOf(e.target);
+      const onInput = e.target && e.target.tagName === 'INPUT';
+      const go = (i) => { if (list[i]) list[i].focus({ preventScroll: true }); };
+      switch (e.key) {
+        case 'ArrowDown':
+        case 'ArrowUp': {
+          if (!list.length) return;
+          const d = e.key === 'ArrowDown' ? 1 : -1;
+          go(cur < 0 ? (d > 0 ? 0 : list.length - 1) : (cur + d + list.length) % list.length);
+          break;
+        }
+        case 'Home': if (onInput) return; go(0); break;
+        case 'End': if (onInput) return; go(list.length - 1); break;
+        case 'Enter':
+        case ' ': {
+          if (onInput) return;
+          const row = e.target.closest && e.target.closest('.gn-more-row');
+          if (!row || !pop.contains(row)) return;
+          e.preventDefault();
+          row.click();       // 列自己的 onclick 會先關掉浮層再執行動作
+          backToAnchor();    // 錨點若被這個動作重畫掉就還不回去（例如版面切換會整頁重畫）
+          return;
+        }
+        case 'Escape':
+          e.preventDefault();
+          e.stopPropagation();   // document 上的 Esc 監聽不必再跑一次，也別順手清掉卡片多選
+          close();
+          backToAnchor();
+          return;
+        case 'Tab':
+          // 不 preventDefault：焦點先回錨點，瀏覽器再從錨點往下一個走，等於「從選單離開」
+          close();
+          backToAnchor();
+          return;
+        default:
+          return;
+      }
+      e.preventDefault();
+    });
+    if (focusFirst) {
+      const first = items()[0];
+      if (first) first.focus({ preventScroll: true });
+    }
+  }
+
   /* 浮層定位（2026-08-10）：所有工具列浮層共用同一套規則，不要各寫各的。
        · 垂直：貼著錨點，按鈕在畫面下半部就往上彈
        · 水平：與錨點**置中對齊**，夾在視窗內留 8px 邊距
@@ -3165,6 +3303,10 @@ class GalleryView extends ItemView {
 
     this.placePopover(pop, anchor);
     this.staggerPopContent(pop, ':scope > *');
+    // 鍵盤操作（2026-11-24，桌機限定）：鍵盤打開才把焦點移進來，見 wirePopoverKeys
+    if (!document.body.classList.contains('is-mobile')) {
+      this.wirePopoverKeys(pop, anchor, () => this.closeListPopover(), !!this._kbOpen);
+    }
 
     const closer = (e) => {
       if (!this._listPop) return;
@@ -3327,6 +3469,8 @@ class GalleryView extends ItemView {
   renderInner() {
     const app = this.app;
     const root = this.contentEl;
+    // 焦點若在左樹的某一列 → 先記下是哪一列，建完樹再還回去（桌機鍵盤，見 treeFocusKey）
+    const treeFocus = this.treeFocusKey();
     // 浮層都掛在 body 上 → 重畫前要收掉，不然錨點沒了它們會變孤兒留在畫面上
     this.closeMorePopover();
     this.closeListPopover();
@@ -3525,32 +3669,20 @@ class GalleryView extends ItemView {
        ⚠️ 2026-08-10：以前只擋搜尋牆、漏了標籤模式，而牆面右鍵的 wireMainCreateMenu()
           從一開始就兩種都擋（`if (leftMode === 'tag') return`）—— 同一個功能的兩個入口
           行為不一致。這次一起比照，判斷條件也抽成同一個 inFolderView。
-       表現方式分兩種（與標籤／攤平鈕同一套原則）：
-         · 搜尋牆是**暫時狀態** → 給 aria-disabled，版位不跳
-         · 標籤模式是**使用者主動切換** → 整顆不顯示
-       ⚠️ 隱藏只做在桌機。手機底部列是 space-evenly 均分，少一顆會讓**整排位移**，
-          而使用者已確認手機維持原況（2026-08-10）。手機那邊標籤模式仍看得到這顆鈕，
-          點下去會建到上次的資料夾 —— 已知的既有行為，要修的話應該是「保留版位但
-          disabled」，而不是隱藏。 */
+       ⚠️ **手機限定**（2026-11-21）：桌機這顆已從膠囊移到牆內表頭（使用者要求，
+          見 renderNoteWall 的 .gn-head-acts）——「在此新建」的「這裡」就是那面牆，
+          放在牆的表頭比放在全域工具列更貼近作用範圍。表頭只在資料夾檢視才有按鈕，
+          所以標籤模式／搜尋牆在桌機自然沒有這顆，不必另外擋。
+       手機維持原況：底部列是 space-evenly 均分，少一顆會讓**整排位移**。
+          標籤模式下這顆仍在但不可用（aria-disabled，版位不跳）。 */
     const inFolderView = !this._searchOn && state.leftMode !== 'tag';
-    if (isMobileUI ? !this._searchOn : state.leftMode !== 'tag') {
+    if (isMobileUI && !this._searchOn) {
       const newBtn = btn.new = this.mkBarBtn(tray, 'file-plus',
         t('Create here (folder / note / canvas / base)'),
         { disabled: !inFolderView });
-      /* 工具列這顆走共用的清單浮層（與排序、標籤同一種外觀與行為）。
-         牆面空白處右鍵仍走原生 Menu（newFileMenu）—— 那裡沒有錨點按鈕可以對齊，
-         而且右鍵跳原生選單本來就是使用者的預期。 */
       if (inFolderView) newBtn.onclick = (e) => {
         e.stopPropagation();
-        const f = this.folderAt(this.path);
-        if (!f) return;
-        this.openListPopover(newBtn, [
-          { icon: 'folder-plus', label: t('Folder'), onClick: () => this.newFolder(f) },
-          null,
-          { icon: 'file-text', label: t('Note'), onClick: () => this.newFile(f, 'md', '') },
-          { icon: 'layout-dashboard', label: t('Canvas'), onClick: () => this.newFile(f, 'canvas', '{}') },
-          { icon: 'database', label: t('Base'), onClick: () => this.newFile(f, 'base', 'views:\n  - type: table\n    name: Table\n') },
-        ]);
+        this.openCreatePopover(newBtn, this.folderAt(this.path));
       };
     }
 
@@ -3595,6 +3727,8 @@ class GalleryView extends ItemView {
        ⚠️ **兩個平台共用同一份順序**（2026-08-11）：新建 · 標籤模式 · 排序 · 搜尋 · 更多。
           以前手機是另一份「左段 mode·eye／右段 search·new·more」，等於同一條工具列
           維護兩份排列，改一邊很容易忘了另一邊。現在只有這一個陣列。
+          （2026-11-21：桌機的「新建」移到牆內表頭，btn.new 只有手機會建，
+            桌機膠囊實際是 標籤模式 · 排序 · 搜尋 · 更多 四顆。順序仍是同一份。）
           平台差異只剩**容器**（手機直接掛在 .gn-bar，桌機掛在原生膠囊 cluster）
           與**外觀**（mkBarBtn 只在桌機掛 .clickable-icon —— 那個 class 在 app.css
           有手機專屬的觸控尺寸規則，掛上去手機會跟著變，CSS 蓋不掉）。 */
@@ -3635,14 +3769,7 @@ class GalleryView extends ItemView {
       //    再依順序 append 到 cluster 的，tray 這時已經空了。
       for (const el of Object.values(btn)) {
         if (!el || !el.isConnected) continue;                    // 沒被排進順序表的（如桌機的 eye）跳過
-        if (el.getAttr('aria-disabled') === 'true') continue;    // 不可用的鈕不進 Tab 順序
-        el.setAttr('tabindex', '0');
-        el.setAttr('role', 'button');
-        el.addEventListener('keydown', (e) => {
-          if (e.key !== 'Enter' && e.key !== ' ') return;
-          e.preventDefault();
-          el.click();
-        });
+        this.wireKeyButton(el);                                  // 不可用的鈕由 wireKeyButton 略過
       }
     }
 
@@ -3771,11 +3898,26 @@ class GalleryView extends ItemView {
       e.stopPropagation();
       this.toggleTree(!splitter.hasClass('gn-split-handle-collapsed'));   // 同上：讀即時狀態
     };
+    /* 鍵盤（2026-11-24，桌機）：可 Tab 到、Enter／空白開合。開合是就地更新、不重畫，
+       這顆鈕一直在 → 焦點不會掉。平常 opacity: 0，:focus-visible 時由 CSS 顯示出來。
+       手機整條分隔桿是 display:none，本來就沒有這顆。 */
+    if (!isMobileUI) this.wireKeyButton(splitToggle);
 
     // 左樹內容包成可單獨重畫（展開/收合/最愛/資料夾配色只重畫這裡，不動右卡片牆）
     this._treeScroll = treeScroll;
     // 使用者手動捲左欄 → 記住位置（重畫上鎖期間的 scroll 事件會被忽略）
     treeScroll.addEventListener('scroll', () => this.saveTreeScroll(), { passive: true });
+    /* 左樹的鍵盤導覽（2026-11-24，桌機限定 —— 手機的觸控行為一行都不動）。
+       掛在捲動容器上做事件委派：refreshTree 只清空重建容器的內容，容器本身留著，
+       所以這兩個監聽每次 renderInner 只掛一次，不會隨列數疊加。 */
+    if (!isMobileUI) {
+      treeScroll.addEventListener('keydown', (e) => this.onTreeKey(e));
+      // 滑鼠點到某列（列有 tabindex，會取得焦點）→ roving 的那一格跟著換過去
+      treeScroll.addEventListener('focusin', (e) => {
+        const el = e.target;
+        if (el && el.matches && el.matches(TREE_KB_SEL)) this.setTreeRoving(el);
+      });
+    }
     this._buildTree = () => {
     const folderColors = state.folderColors || {};
     const hiddenSet = new Set(state.hiddenFolders || []);
@@ -3797,6 +3939,14 @@ class GalleryView extends ItemView {
     rootRow.createSpan('gn-tname').setText(this.app.vault.getName());  // 動態 vault 名（原本寫死）
     rootRow.onclick = () => this.navigate('');
     this.wireMoveTarget(rootRow, '', 'gn-tmove');
+    /* 桌機鍵盤（2026-11-24）：根目錄列也是樹的一列（樹的第一層、所有資料夾的父列）。
+       data-gn-root 只給鍵盤導覽認列用；不要掛 data-gn-folder —— 多選與排序都不該算到它。 */
+    if (!isMobileUI) {
+      rootRow.dataset.gnRoot = '1';
+      rootRow.setAttr('role', 'treeitem');
+      rootRow.setAttr('aria-level', '1');
+      rootRow.setAttr('aria-selected', String(!this.path));
+    }
 
     // 遞迴建樹（每列：caret + 縮圖 + 名稱 + 數量）
     const buildLevel = (parentFolder, depth) => {
@@ -3812,7 +3962,7 @@ class GalleryView extends ItemView {
         const isHidden = hiddenSet.has(it.folder.path);
 
         const row = treeScroll.createDiv('gn-tnode');
-        row.tabIndex = 0;                            // 可取得鍵盤焦點（供 Enter 改名）
+        row.tabIndex = 0;                            // 可取得鍵盤焦點（供 Enter 改名）；桌機建完樹後由 syncTreeRoving 改成只有一列是 0
         row.style.setProperty('--gn-depth', String(depth));
         if (depth > 1) row.addClass('gn-tchild');   // 巢狀 → 畫左側引導線
         row.dataset.path = it.folder.path;
@@ -3829,6 +3979,15 @@ class GalleryView extends ItemView {
         if (hasKids && isOpen) row.addClass('gn-topen');
         // 多選中的列：重畫後要還原勾選樣式，否則展開/收合一次選取就「看起來」消失了
         if (this.selFolders.has(it.folder.path)) row.addClass('gn-tmulti');
+        /* 樹的語意（2026-11-24，桌機）。樹是扁平的一排 .gn-tnode（靠 --gn-depth 縮排），
+           沒有巢狀的 group 容器 → 層級要用 aria-level 告訴輔助技術（根目錄列是第 1 層）。
+           tabIndex 先維持 0，建完整棵樹後由 syncTreeRoving() 改成只有一列是 0。 */
+        if (!isMobileUI) {
+          row.setAttr('role', 'treeitem');
+          row.setAttr('aria-level', String(depth + 1));
+          row.setAttr('aria-selected', String(this.path === it.folder.path));
+          if (hasKids) row.setAttr('aria-expanded', String(isOpen));
+        }
 
         // 圖示欄：平常是資料夾圖示，hover 時換成箭頭（可展開的話）
         const { thumb, caret } = makeIconSlot(row);
@@ -3855,6 +4014,9 @@ class GalleryView extends ItemView {
         // 選取此資料夾後按 Enter → 原地變輸入框改名（macOS Finder 風格）
         row.onkeydown = (e) => {
           if (e.key !== 'Enter' || nameEl._editing) return;
+          /* 只認列本身的 Enter（2026-11-24）。改名輸入框裡按 Enter 會冒泡到這裡，
+             而名稱沒改時 finish() 已經同步把 _editing 清掉 → 以前會立刻又開一次改名框。 */
+          if (e.target !== row || isImeKey(e)) return;
           e.preventDefault();
           /* 選取模式下 Enter ＝ 加減選，不是改名。點列已經是 toggle 了，
              鍵盤卻跑去改名會前後不一 —— 而且點一下列就會 focus 它，很容易誤按。 */
@@ -3985,7 +4147,7 @@ class GalleryView extends ItemView {
             menu.addItem((i) => i.setTitle(t('Hide this folder')).setIcon('eye-off').onClick(() => this.setFolderHidden(it.folder.path, true)));
           }
           if (this.canReveal()) {
-            menu.addItem((i) => i.setTitle(t('Reveal in Finder')).setIcon('folder-open').onClick(() => this.revealInSystem(it.folder)));
+            menu.addItem((i) => i.setTitle(t('Reveal in system explorer')).setIcon('folder-open').onClick(() => this.revealInSystem(it.folder)));
           }
           menu.addSeparator();
           menu.addItem((i) => i.setTitle(t('Delete folder')).setIcon('trash').setWarning(true).onClick(() => this.confirmDelete(it.folder)));
@@ -4070,9 +4232,16 @@ class GalleryView extends ItemView {
     if (state.leftMode === 'tag') this.folderReorderMode = false;   // 標籤樹沒有資料夾可排
     if (state.leftMode === 'tag' && (this.selFolders.size || this.folderSelMode)) this.clearFolderSel();
     else { this.syncFolderSelMarks(); this.updateFolderSelBar(); }
+    /* 桌機鍵盤：資料夾模式才是一棵 tree（標籤樹這次沒做鍵盤導覽，不掛角色以免誤導）。
+       roving tabindex：整棵樹只有一列在 Tab 順序裡，見 syncTreeRoving。 */
+    if (!isMobileUI) {
+      if (state.leftMode === 'tag') treeScroll.removeAttribute('role');
+      else { treeScroll.setAttr('role', 'tree'); this.syncTreeRoving(); }
+    }
     this.restoreTreeScroll();   // 內容畫完 → 還原捲動位置（並解除上鎖）
     };
     this._buildTree();
+    this.restoreTreeFocus(treeFocus);
 
     /* --- 右：搜尋結果 / 連結牆 / 標籤筆記 / 資料夾筆記牆 --- */
     this.renderMainContent(main);
@@ -4275,11 +4444,18 @@ class GalleryView extends ItemView {
   }
 
   // 標籤改名/合併核心（2026-07-19）：把 oldPath（含子孫如 old/xxx）改成 newPath。
-  // 逐筆走 processFrontMatter（內文行內標籤不動）；回傳更新筆數。
+  // 逐筆走 processFrontMatter；內文的 #標籤由 renameTagInBody 處理（2026-08-01 起）；回傳更新筆數。
+  /* 2026-11-24：順序改成「先改內文、再改 frontmatter」。
+       內文替換靠 metadataCache 記下的字元偏移量；以前先跑 processFrontMatter，
+       frontmatter 長度一變（例如 tags 字串 → 陣列、標籤名變長），偏移量整段位移，
+       renameTagInBody 的比對就失敗、整篇被跳過。內文先改則 frontmatter 還沒動，偏移量仍然準。
+     「已更新」改成以檔案為單位去重：同一篇內文與 frontmatter 都有改，以前會被算兩次。 */
   async renameTag(oldPath, newPath, silent) {
     const idx = this.buildTagIndex();
     const files = [...(idx.map.get(oldPath) || [])];
-    let changed = 0;
+    // 內文的 #標籤（frontmatter 以外）——必須在 processFrontMatter 之前做，理由見上
+    const body = await this.renameTagInBody(oldPath, newPath, files);
+    const touchedPaths = new Set(body.changedPaths || []);
     for (const p of files) {
       const f = asFile(this.app, p);
       if (!(f instanceof TFile)) continue;
@@ -4298,12 +4474,10 @@ class GalleryView extends ItemView {
           });
           if (touched) fm.tags = [...new Set(next)];   // 合併撞名時去重
         });
-        if (touched) changed++;
+        if (touched) touchedPaths.add(f.path);
       } catch (e) {}
     }
-    // 內文的 #標籤（frontmatter 以外）
-    const body = await this.renameTagInBody(oldPath, newPath, files);
-    changed += body.changed;
+    const changed = touchedPaths.size;
 
     if (!silent) {
       new Notice(t('Renamed #{{old}} → #{{new}} in {{n}} note(s)', { old: oldPath, new: newPath, n: changed }));
@@ -4324,6 +4498,7 @@ class GalleryView extends ItemView {
         並回報，寧可少改也不要改壞內容。 */
   async renameTagInBody(oldPath, newPath, files) {
     let changed = 0, skipped = 0;
+    const changedPaths = [];      // 2026-11-24：給 renameTag 以檔案為單位去重計數
     for (const p of files) {
       const f = asFile(this.app, p);
       if (!(f instanceof TFile)) continue;
@@ -4357,10 +4532,10 @@ class GalleryView extends ItemView {
           const r = rewrite(data);
           if (r === null) ok = false; else await this.app.vault.modify(f, r);
         }
-        if (ok) changed++; else skipped++;
+        if (ok) { changed++; changedPaths.push(f.path); } else skipped++;
       } catch (e) { skipped++; }
     }
-    return { changed, skipped };
+    return { changed, skipped, changedPaths };
   }
 
   // 標籤刪除（2026-07-19）：從所有筆記的 frontmatter 移除該標籤（含子孫）。內文行內標籤不動。
@@ -4434,7 +4609,7 @@ class GalleryView extends ItemView {
     };
     [...map.keys()].sort().forEach((p) => getNode(p));
 
-    const byName = (a, b) => a.name.localeCompare(b.name, 'zh-Hant');
+    const byName = (a, b) => cmpZhHant(a.name, b.name);
     const renderNode = (node, depth) => {
       const hasKids = node.children.length > 0;
       const isOpen = expanded.has(node.path);
@@ -4699,15 +4874,31 @@ class GalleryView extends ItemView {
       if (e.button) return;   // 只認主鍵／觸控
       e.preventDefault();
       e.stopPropagation();
+      this._treeReordering = true;   // 先設：startReorderDrag 裡同步發生的事也要擋得到
       const started = startReorderDrag({
         event: e,
         row,
         scroller: this._treeScroll,
         rows: () => this.folderRowEls(),
         onDrop: (dragged, target, zone) => this.commitReorderDrop(row, dragged, target, zone),
+        onEnd: () => this.endTreeReorder(),
       });
-      if (started && navigator.vibrate) { try { navigator.vibrate(10); } catch (er) {} }
+      if (!started) { this._treeReordering = false; return; }   // 沒開始就不會有 onEnd
+      if (navigator.vibrate) { try { navigator.vibrate(10); } catch (er) {} }
     });
+  }
+  /* 手機排序拖曳結束（放開、取消、把手被移出畫面都會走到，見 treereorder.js 的 onEnd）。
+     commitReorderDrop 已經在這之前跑完（它自己的 refreshTree 不受旗標影響），
+     這裡只負責把拖曳期間被延後的重畫補回來：
+       • 同步定位 → syncToFile 照常處理（它自己會延到下一幀才重畫）
+       • 整頁重畫 → 走 refreshViews 的 150ms 去抖，順便讓放開時那 170ms 的落位動畫先播完 */
+  endTreeReorder() {
+    this._treeReordering = false;
+    const d = this._reorderDeferred;
+    this._reorderDeferred = null;
+    if (!d) return;
+    if (d.file) this.syncToFile(d.file);
+    if (d.render) this.plugin.refreshViews();
   }
   /* 把手放開 → 寫入新順序。
      reorderSibling 會重畫整棵樹，treePlay 再讓每一列「從重畫前的版面位置」滑到新位置。
@@ -4828,14 +5019,16 @@ class GalleryView extends ItemView {
       this.render();
     }).open();
   }
-  deleteSelected() {
+  async deleteSelected() {
     const paths = [...this.selected];
     // 連同孤兒附件（2026-07-20，比照單筆刪除）：確認視窗多一個勾選項（預設勾）
-    const orphans = this.orphanAttachmentsOfMany(paths);
+    // 2026-11-24：改走 collectOrphans，封面純路徑與 canvas 的引用也算；無法確定時預設不勾
+    const { orphans, uncertain } = await this.collectOrphans((refs) => this.orphanAttachmentsOfMany(paths, refs));
     const extra = orphans.length ? {
-      label: t('Also delete {{n}} attachment(s) not referenced by any other note', { n: orphans.length }),
+      label: t('Also delete {{n}} attachment(s) not referenced by any other note', { n: orphans.length })
+        + (uncertain ? ' ' + t('(some references could not be verified)') : ''),
       items: orphans.map((f) => f.path),
-      checked: true,
+      checked: !uncertain,
     } : null;
     new ConfirmModal(this.app, t('Delete the {{n}} selected items? (moves to trash)', { n: paths.length }), async (withExtra) => {
       for (const p of paths) {
@@ -4868,8 +5061,15 @@ class GalleryView extends ItemView {
     /* 換頁/重畫 → 丟掉還沒開工的縮圖任務。
        使用者已經捲走了，繼續做只會排擠新畫面該做的那幾張
        （正在解碼中的 1–2 張無法中斷，讓它做完，反正結果會進快取）。
-       og 圖抓取與 PDF 解析同理（兩者的等待者會拿到 null，自然什麼都不做）。 */
+       og 圖抓取與 PDF 解析同理：被丟掉的等待者拿到的是 GATE_DROPPED（不是 null），
+       卡片若還在文件裡就由 requeueLazy 放回 IntersectionObserver 重新排隊，
+       已經不在（本面板換頁）就什麼都不做（2026-11-24 更正舊註解「拿到 null」）。
+       2026-11-24：被丟掉的縮圖會在下一個 macrotask 回呼 THUMB_DROPPED，
+       卡片還在畫面上（＝另一個畫廊面板的卡）就重新排隊，見 setCardImage。 */
     if (this.plugin.thumbs) this.plugin.thumbs.dropPending();
+    /* 封面縮圖的等待登記一併清空：本面板被丟掉的卡片已移出文件、不會再排，
+       分批渲染的卡片也不會逐張 unregister，留著就是一直抓住已移除的卡片節點。 */
+    this._coverWaits = null;
     if (this.plugin.ogGate) this.plugin.ogGate.dropPending();
     if (this.plugin.pdfGate) this.plugin.pdfGate.dropPending();
 
@@ -4885,6 +5085,7 @@ class GalleryView extends ItemView {
     if (this._ogObserver) this._ogObserver.disconnect();
     if (this._wallIO) { this._wallIO.disconnect(); this._wallIO = null; }
     this._ogObserver = new IntersectionObserver((entries, obs) => {
+      const coverGos = [];
       for (const en of entries) {
         if (!en.isIntersecting) continue;
         obs.unobserve(en.target);
@@ -4892,7 +5093,11 @@ class GalleryView extends ItemView {
         if (card._prevFile && card._prevEl) { this.loadPreview(card._prevFile, card._prevEl); card._prevFile = null; }
         if (card._ogFile) { this.loadLinkPreview(card._ogFile, card); card._ogFile = null; }
         if (card._pdfFile) { this.loadPdfThumb(card._pdfFile, card, card._pdfPh); card._pdfFile = null; }
+        if (card._coverThumbGo) { coverGos.push(card._coverThumbGo); card._coverThumbGo = null; }
       }
+      /* 筆記封面縮圖（見 setCardImage）：倒著排進佇列。
+         縮圖佇列是 LIFO，entries 大致是由上到下，倒著排＝畫面最上方的先做。 */
+      for (let i = coverGos.length - 1; i >= 0; i--) coverGos[i]();
     }, { rootMargin: '400px' });
   }
 
@@ -5035,8 +5240,7 @@ class GalleryView extends ItemView {
     const cp = cardColors[it.file.path] && CARD_PALETTE_BY_KEY[cardColors[it.file.path]];
     if (cp) {
       card.addClass('gn-card-colored');
-      card.style.background = cp.bg;
-      card.style.setProperty('--gn-card-fg', cp.fg);
+      applyCardColor(card, cp);
     }
     // 釘選角標（feature 4）：點角標即取消釘選
     if (this.isPinned(it.file.path)) {
@@ -5124,7 +5328,7 @@ class GalleryView extends ItemView {
     // （2026-07-20 移除）卡片上的「顯示連結牆」🔗 按鈕：連結牆功能整套下架。
 
     let ndrag = false;
-    card.onclick = (e) => {
+    const activate = (e) => {
       if (ndrag) return;
       if (e.metaKey || e.ctrlKey) {
         // 起手第一下複選：把「目前開啟中的那張卡」一併納入——
@@ -5143,6 +5347,20 @@ class GalleryView extends ItemView {
       else if (this.selected.size) { this.clearSel(); }
       else { this.openNote(it.file, false); }
     };
+    card.onclick = activate;
+    /* 鍵盤（2026-11-24，桌機限定）：卡片可 Tab 到，Enter 走**跟點擊同一條路徑**（activate），
+       修飾鍵也一樣：Cmd／Ctrl＋Enter＝加減選、Shift＋Enter＝範圍選（這個外掛的 Cmd＋點擊
+       本來就是多選、不是開新分頁；要開新分頁走右鍵選單的「在新分頁開啟」）。
+       虛擬捲動會卸載／重掛卡片，這裡不追焦點、也不做方向鍵導覽。 */
+    if (!document.body.classList.contains('is-mobile')) {
+      card.tabIndex = 0;
+      card.setAttr('role', 'link');
+      card.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' || e.target !== card || isImeKey(e)) return;
+        e.preventDefault();
+        activate(e);
+      });
+    }
 
     // 拖曳搬移：把筆記拖到左側資料夾列
     card.setAttr('draggable', 'true');
@@ -5171,10 +5389,12 @@ class GalleryView extends ItemView {
         if (dm && typeof dm.dragFile === 'function' && typeof dm.onDragStart === 'function') {
           dm.onDragStart(e, dm.dragFile(e, it.file, 'gallery-navigator'));
         } else if (e.dataTransfer) {
-          e.dataTransfer.setData('text/plain', '[[' + it.file.basename + ']]');
+          e.dataTransfer.setData('text/plain', '[[' + this.app.metadataCache.fileToLinktext(it.file, '', true) + ']]');
         }
       } catch (err) {
-        if (e.dataTransfer) e.dataTransfer.setData('text/plain', '[[' + it.file.basename + ']]');
+        // 2026-11-24：退路的連結文字改用 fileToLinktext（同右鍵「複製 wiki 連結」），
+        // 以前用 basename，圖片／PDF／Canvas 少了副檔名會連不到
+        try { if (e.dataTransfer) e.dataTransfer.setData('text/plain', '[[' + this.app.metadataCache.fileToLinktext(it.file, '', true) + ']]'); } catch (e2) {}
       }
     });
     card.addEventListener('dragend', () => {
@@ -5218,17 +5438,21 @@ class GalleryView extends ItemView {
         });
       });
       menu.addSeparator();
-      menu.addItem((i) => i.setTitle(t('Copy wiki link')).setIcon('link').onClick(() => copyToClipboard('[[' + it.name + ']]')));
+      /* 2026-11-24：以前是 '[[' + 不含副檔名的檔名 + ']]'，圖片／PDF／Canvas 會連不到
+         （[[photo]] 找不到 photo.jpg）。改用 fileToLinktext，與多選的「複製連結」相同：
+         md 省略副檔名、其他檔保留，同名檔自動帶路徑。 */
+      menu.addItem((i) => i.setTitle(t('Copy wiki link')).setIcon('link').onClick(() =>
+        copyToClipboard('[[' + this.app.metadataCache.fileToLinktext(it.file, '', true) + ']]')));
       if (this.canReveal()) {
-        menu.addItem((i) => i.setTitle(t('Reveal in Finder')).setIcon('folder-open').onClick(() => this.revealInSystem(it.file)));
+        menu.addItem((i) => i.setTitle(t('Reveal in system explorer')).setIcon('folder-open').onClick(() => this.revealInSystem(it.file)));
       }
       menu.addSeparator();
       menu.addItem((i) => i.setTitle(t('Delete')).setIcon('trash').setWarning(true).onClick(() => this.confirmDelete(it.file)));
       return menu;
     });
 
-    // 有延遲工作（內文預覽 / 連結圖 / PDF 縮圖）→ 掛觀察器，捲到附近才載入
-    if (card._prevFile || card._ogFile || card._pdfFile) this._ogObserver.observe(card);
+    // 有延遲工作（內文預覽 / 連結圖 / PDF 縮圖 / 筆記封面縮圖）→ 掛觀察器，捲到附近才載入
+    if (card._prevFile || card._ogFile || card._pdfFile || card._coverThumbGo) this._ogObserver.observe(card);
 
     // masonry 為 null＝虛擬化模式：位置與寬度由 VirtualWall 統一寫，這裡只設定位方式
     if (masonry) masonry.add(card);
@@ -5241,16 +5465,29 @@ class GalleryView extends ItemView {
         參照表，留著已移除的節點會讓後續操作對著殭屍元素設 class（看起來像沒反應）。 */
   unregisterCard(el, it) {
     if (this._ogObserver) { try { this._ogObserver.unobserve(el); } catch (e) {} }
+    el._coverThumbGo = null;                   // 還沒捲到就被卸載：封面縮圖根本不用排
+    const coverPath = this.dropCoverWait(el);  // 已經在排的筆記封面縮圖（圖檔路徑）
+    const thumbs = this.plugin.thumbs;
     const arr = this._cardEls && this._cardEls.get(it.file.path);
+    /* 筆記封面：沒有別的筆記卡在等同一張圖、也沒有那張圖自己的圖片卡掛著，才取消。
+       ⚠️ 縮圖佇列以圖檔路徑去重，取消會把整個項目（連同別張卡的回呼）一起丟掉，
+          別張卡就會永遠停在空白佔位。拿不準時寧可不取消（最多是背景多做一張）。 */
+    if (coverPath && thumbs && !this.coverWaiting(coverPath)) {
+      const imgCards = this._cardEls && this._cardEls.get(coverPath);
+      if (!(imgCards && imgCards.length)) {
+        try { thumbs.cancel(coverPath); } catch (e) {}
+      }
+    }
     if (!arr) return;
     const i = arr.indexOf(el);
     if (i >= 0) arr.splice(i, 1);
     /* 這個路徑已經沒有任何掛載中的卡片 → 取消它排隊中的縮圖工作，
        別讓看不見的卡片排擠掉現在畫面上的（已在解碼的無法中斷，讓它做完）。
        ⚠️ 一定要等 splice 之後再判斷：同一個檔案可能同時有多張卡（互相引用的牆），
-          還有別張卡在等的話就不能取消。 */
-    if (!arr.length && this.plugin.thumbs) {
-      try { this.plugin.thumbs.cancel(it.file.path); } catch (e) {}
+          還有別張卡在等的話就不能取消。
+       ⚠️ 同一張圖也可能是某則筆記的封面、有筆記卡正在等它 → 也不能取消。 */
+    if (!arr.length && thumbs && !this.coverWaiting(it.file.path)) {
+      try { thumbs.cancel(it.file.path); } catch (e) {}
     }
   }
 
@@ -5389,7 +5626,8 @@ class GalleryView extends ItemView {
       head.createSpan({ cls: 'gn-bar-title-text', text: headText });
     }
 
-    /* 右上角：標籤 / 版面 / 攤平（2026-08-10 從工具列移來，2026-08-11 手機也沿用）。
+    /* 右上角：（桌機）新建 / 標籤 / 版面 / 攤平（2026-08-10 從工具列移來，2026-08-11 手機也沿用；
+       新建是 2026-11-21 才從桌機膠囊列移來，手機沒有這顆，見下方）。
        三者只作用於「目前這面牆」，放在牆的表頭比放在全域工具列更貼近作用範圍。
        只在資料夾檢視出現 —— 搜尋牆與標籤模式下它們都沒有作用（理由見工具列那段）。
        手機沿用同一套之後，「⋯ 更多」裡的標籤膠囊與攤平列就是重複入口，已一併移除。
@@ -5399,6 +5637,26 @@ class GalleryView extends ItemView {
     if (!headOverride && folder && this.plugin.state.leftMode !== 'tag') {
       head.addClass('gn-head-has-acts');
       const acts = head.createDiv('gn-head-acts');
+
+      /* 在此新建（2026-11-21 從桌機膠囊列移來，使用者要求）。**桌機限定** ——
+         手機的入口仍是底部工具列那顆，兩邊同時出現就是重複入口。
+         · 排在最左：原本三顆（標籤／版面／攤平）離右緣的位置完全不變
+         · 建在「這面牆」的資料夾：直接用傳進來的 folder，不必再 folderAt(this.path)
+         · 搜尋開啟但還沒打字時，牆上仍是資料夾內容、表頭也在 —— 但牆面右鍵的
+           wireMainCreateMenu() 在 _searchOn 時是擋掉的，同一個功能的兩個入口要一致
+           → 這裡給 aria-disabled（版位不跳），不掛 onclick。 */
+      let newBtn = null;
+      if (!isMobileUI) {
+        const canCreate = !this._searchOn;
+        newBtn = this.mkBarBtn(acts, 'file-plus',
+          t('Create here (folder / note / canvas / base)'),
+          { disabled: !canCreate, cls: 'gn-head-btn', key: 'new' });
+        if (canCreate) newBtn.onclick = (e) => {
+          e.stopPropagation();
+          this.openCreatePopover(newBtn, folder);
+        };
+      }
+
       const nTags = this.folderTags().length;
       // 亮起的條件是「面板展開中」**或**「正在篩選」—— 面板收起來時仍看得出有套篩選
       const filtering = !!(this._tagFilter && this._tagFilter.size);
@@ -5411,7 +5669,11 @@ class GalleryView extends ItemView {
         // 只切 class，不重畫 —— 卡片會被 CSS 的高度補間自然推下去
         const bar = this._main && this._main.querySelector('.gn-tagbar');
         if (bar) bar.toggleClass('gn-tagbar-open', !!this._tagOpen);
-        tagsBtn.toggleClass('is-active', !!this._tagOpen || !!(this._tagFilter && this._tagFilter.size));
+        if (bar && !isMobileUI) bar.inert = !this._tagOpen;   // 收起時晶片不能被 Tab 到（見建立處）
+        /* ⚠️ 亮起的 class 要跟 mkBarBtn 建立時一致（2026-11-24 修）：桌機 is-active、手機 gn-btn-on。
+           以前寫死 is-active → 手機點了標籤鈕，亮起狀態完全不會變。 */
+        tagsBtn.toggleClass(isMobileUI ? 'gn-btn-on' : 'is-active',
+          !!this._tagOpen || !!(this._tagFilter && this._tagFilter.size));
       };
 
       /* 這個資料夾的圖片卡版面（2026-08-10）。全域預設在「⋯ 更多」，這裡是**單一資料夾的覆寫**。
@@ -5466,6 +5728,9 @@ class GalleryView extends ItemView {
         this.plugin.saveState();
         this.render();
       };
+      // 鍵盤可及性：比照工具列，只在桌機補（手機不掛原生 clickable-icon，也沒有焦點框樣式）。
+      // 表頭每次重畫都是新建的按鈕，這裡只會掛一次監聽器。
+      if (!isMobileUI) for (const b of [newBtn, tagsBtn, layoutBtn, flatBtn]) this.wireKeyButton(b);
 
       /* 內嵌標籤面板：表頭下方、卡片上方。展開時把卡片往下推（見 .gn-tagbar 的說明）。
          ⚠️ 一律建立（只要有標籤），開合只切 class —— 這樣按鈕的 onclick 不必重畫，
@@ -5473,6 +5738,10 @@ class GalleryView extends ItemView {
       if (nTags) {
         const bar = container.createDiv('gn-tagbar');
         bar.toggleClass('gn-tagbar-open', !!this._tagOpen);
+        /* 桌機鍵盤（2026-11-24）：晶片現在可聚焦了，但面板收起時它們只是高度 0、仍在 DOM 裡
+           → 不擋的話 Tab 會停在看不見的晶片上。inert 讓整塊在收起時不可聚焦、不可點。
+           手機不掛：手機沒有接鍵盤導覽，收起的面板本來也點不到。 */
+        if (!isMobileUI) bar.inert = !this._tagOpen;
         const inner = bar.createDiv('gn-tagbar-inner');
         this.fillTagChips(inner, this.folderTags());
         if (this._tagFilter && this._tagFilter.size) {
@@ -5499,6 +5768,13 @@ class GalleryView extends ItemView {
             this._tagFilter.delete(tag);
             this.rerenderMain();
           };
+          /* 鍵盤（2026-11-24，桌機）：Enter／空白＝移除這個篩選。這顆會跟著消失，
+             焦點改交給剩下的第一顆篩選膠囊；都沒了就交給表頭的標籤鈕。 */
+          if (!isMobileUI) {
+            this.wireKeyButton(chip, () => this._main && (
+              this._main.querySelector('.gn-wall-chips .gn-head-tag')
+              || this._main.querySelector('.gn-head-btn[data-gnk="tags"]')));
+          }
         }
       }
     }
@@ -5638,684 +5914,13 @@ class GalleryView extends ItemView {
   // 右欄：某則筆記的關係牆。沿用卡片牆的呈現，分「連結」與「反向連結」兩區
 }
 
-class GallerySettingTab extends PluginSettingTab {
-  constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
-
-  /* 小工具：一個功能分組的標題（左對齊、正常字色的 H2） */
-  group(containerEl, title, desc) {
-    const h = containerEl.createEl('h2', { text: title, cls: 'gn-set-h' });
-    if (desc) containerEl.createEl('p', { text: desc, cls: 'setting-item-description gn-set-desc' });
-    return h;
-  }
-
-  display() {
-    const { containerEl } = this;
-    containerEl.empty();
-    containerEl.addClass('gn-settings');
-    const st = this.plugin.state;
-    const save = () => this.plugin.saveState();
-    const reloadHint = () => new Notice(t('Takes effect after reloading the plugin (or restarting Obsidian)'), 5000);
-
-    /* ══ 0. 語言 ══ */
-    new Setting(containerEl).setName(t('Language'))
-      .setDesc(t('Interface language. Auto follows the Obsidian language setting.'))
-      .addDropdown((d) => {
-        d.addOption('', t('Auto'));
-        d.addOption('en', 'English');
-        d.addOption('zh-TW', '繁體中文');
-        d.setValue(st.lang || '');
-        d.onChange((v) => { st.lang = v; setLang(v); save(); this.display(); this.plugin.refreshViews(); });
-      });
-
-    /* ══ 1. 卡片牆（核心，永遠啟用） ══ */
-    this.group(containerEl, t('Card wall'));
-    // 手機欄數設定已移入工具列「⋯ 更多」面板（2026-07-19）
-
-    // 圖片卡版面已移入工具列「⋯ 更多」面板（2026-08-10）：
-    // 它是「看的時候會想換」的東西，不是「設定一次就忘」的偏好，放在手邊比較合理。
-
-    new Setting(containerEl)
-      .setName(t('Auto card color from cover image'))
-      .setDesc(t('Tints each card with the dominant color of its cover image. Cards you colored manually are left alone.'))
-      .addToggle((tg) => tg.setValue(!!st.autoCardColor)
-        .onChange((v) => { st.autoCardColor = v; save(); this.plugin.refreshViews(); }));
-
-    new Setting(containerEl)
-      .setName(t('Open notes without focusing the editor'))
-      .setDesc(t('Notes opened from the gallery start unfocused, so a first-line image embed stays rendered instead of expanding to markdown. Click into the note to edit as usual.'))
-      .addToggle((tg) => tg.setValue(st.openUnfocused !== false)
-        .onChange((v) => { st.openUnfocused = v; save(); }));
-
-    new Setting(containerEl)
-      .setName(t('Match the mobile drawer to the gallery'))
-      .setDesc(t('Mobile only. Paints the sidebar drawer with the gallery background and removes the blank strip above it, so the gallery blends into the drawer instead of sitting in it as a grey block. Only applies while the gallery is the active drawer tab; other tabs are untouched.'))
-      .addToggle((tg) => tg.setValue(st.mobileDrawerSkin !== false)
-        .onChange((v) => { st.mobileDrawerSkin = v; save(); this.plugin.syncDrawerSkin(); }));
-
-    new Setting(containerEl)
-      .setName(t('Image lightbox actions'))
-      .setDesc(t('Adds a floating action bar (copy, visual search, reveal in Finder) to the image lightbox Obsidian shows when you click an image. Turn this off if a future Obsidian update changes the lightbox and the bar misbehaves.'))
-      .addToggle((tg) => tg.setValue(st.enableLightboxActions !== false)
-        .onChange((v) => { st.enableLightboxActions = v; save(); }));
-
-    new Setting(containerEl)
-      .setName(t('Virtualized card wall'))
-      .setDesc(t('In large folders, keeps only the cards near the viewport in the DOM and recycles the rest. Greatly reduces memory and scrolling lag. Turn off if you see layout jumps while scrolling.'))
-      .addToggle((tg) => tg.setValue(st.virtualWall !== false)
-        .onChange((v) => { st.virtualWall = v; save(); this.plugin.refreshViews(); }));
-
-    new Setting(containerEl)
-      .setName(t('Image thumbnails'))
-      .setDesc(t('Large images are downscaled once and cached, so cards no longer decode full-resolution originals. This is what keeps big image folders from exhausting memory on mobile.'))
-      .addButton((b) => b.setButtonText(t('Clear thumbnail cache')).onClick(async () => {
-        const n = await this.plugin.thumbs.prune();
-        new Notice(t('Removed {{n}} stale thumbnails', { n }));
-      }));
-
-    /* ══ 2. 圖片預覽 ══ */
-    this.group(containerEl, t('Image peek'), t('Canvas has no built-in image viewer, so this fills that gap: double-click an image or press Space. Matches the look of the lightbox Obsidian shows in notes. Notes themselves are left to Obsidian.'));
-    new Setting(containerEl)
-      .setName(t('Enable image peek (Canvas)'))
-      // 即時生效（handler 每次都讀這個開關，模組本身一律啟動）→ 不再提示重載
-      .addToggle((tg) => tg.setValue(st.enablePeek !== false)
-        .onChange((v) => { st.enablePeek = v; save(); this.display(); }));
-    if (st.enablePeek !== false && this.plugin.renderPeekSettings) {
-      this.plugin.renderPeekSettings(containerEl, this.plugin);
-    }
-
-    /* ══ 3. 連結卡片 ══ */
-    this.group(containerEl, t('Link cards'), t('Bare URLs on their own line become rich preview cards (reading mode / Live Preview / Canvas).'));
-    new Setting(containerEl)
-      .setName(t('Enable link cards'))
-      .addToggle((tg) => tg.setValue(st.enableLinkCards !== false)
-        .onChange((v) => { st.enableLinkCards = v; save(); reloadHint(); this.display(); }));
-    if (st.enableLinkCards !== false && this.plugin.renderLinkCardSettings) {
-      this.plugin.renderLinkCardSettings(containerEl, this.plugin);
-    }
-
-    /* ══ 3.5 淨化連結 ══ */
-    this.group(containerEl, t('Clean links'),
-      t('Adds a right-click item in the editor that strips tracking parameters (utm_*, xmt, slof, fbclid, gclid…) from URLs. Everything else in the query string is kept.'));
-    new Setting(containerEl)
-      .setName(t('Enable clean links'))
-      .addToggle((tg) => tg.setValue(st.enableCleanLink !== false)
-        .onChange((v) => { st.enableCleanLink = v; save(); this.display(); }));
-    if (st.enableCleanLink !== false && this.plugin.renderCleanLinkSettings) {
-      this.plugin.renderCleanLinkSettings(containerEl, this.plugin);
-    }
-  }
-}
-
 /* ===== Plugin ===== */
 
-/* ==================== 搜尋索引（ICU 斷詞 + bigram 兜底 + BM25）====================
-   為什麼要混合兩種斷詞：
-   - Intl.Segmenter（瀏覽器內建 ICU）：詞義正確、排名準，但會切錯。
-       實測「極簡直觀」→ [極][簡直][觀]，導致搜「極簡」「直觀」全都漏掉。
-   - bigram（雙字元）：把「設計思考」拆成 設計/計思/思考，絕不漏搜，但雜訊多、排名差。
-   → 兩者同時索引：ICU 負責「排名準」，bigram 負責「不漏搜」。
-   （Omnisearch 要另外裝 Chinese Segmenter 才能搜中文，這裡不用。）
-   ============================================================================ */
-
-const GN_CJK_RUN = /[㐀-䶿一-鿿豈-﫿぀-ヿ가-힯]+/g;
-const _gnSeg = (typeof Intl !== 'undefined' && Intl.Segmenter)
-  ? new Intl.Segmenter('zh-TW', { granularity: 'word' })
-  : null;
-
-function gnTokenize(text) {
-  const out = [];
-  if (!text) return out;
-  const s = String(text).toLowerCase();
-  if (_gnSeg) {
-    for (const x of _gnSeg.segment(s)) if (x.isWordLike) out.push(x.segment);
-  } else {
-    for (const m of s.match(/[a-z0-9_]+/g) || []) out.push(m); // 沒有 Segmenter 時的退路
-  }
-  // CJK bigram 兜底
-  const runs = s.match(GN_CJK_RUN);
-  if (runs) {
-    for (const run of runs) {
-      if (run.length === 1) { out.push(run); continue; }
-      for (let i = 0; i < run.length - 1; i++) out.push(run.slice(i, i + 2));
-    }
-  }
-  return out;
-}
-
-// 去掉 frontmatter / 程式碼區塊 / 網址，減少索引雜訊
-function gnCleanBody(raw) {
-  let s = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
-  s = s.replace(/```[\s\S]*?```/g, ' ');
-  s = s.replace(/!?\[\[([^\]|]*)(?:\|[^\]]*)?\]\]/g, ' $1 ');
-  s = s.replace(/https?:\/\/\S+/g, ' ');
-  return s;
-}
-
-// 查詢用斷詞：若已有 2 字以上的 token，就丟掉單字 CJK
-// （ICU 會把「極簡」也切出單字 極/簡，導致任何含「極」或「簡」的筆記都被撈進來、稀釋排名）
-function gnTokenizeQuery(q) {
-  const all = gnTokenize(q);
-  const multi = all.filter((t) => t.length >= 2);
-  return multi.length ? multi : all;
-}
-
-/* ===== 命中高亮 ===== */
-
-// 要高亮的詞：完整查詢字串 + ICU 切出的詞（≥2 字）。
-// 刻意「不」用 bigram —— bigram 會產生「計思」這種怪片段，高亮起來很醜。
-function gnHighlightTerms(q) {
-  const s = String(q || '').trim();
-  if (!s) return [];
-  const set = new Set([s.toLowerCase()]);
-  if (_gnSeg) {
-    for (const x of _gnSeg.segment(s.toLowerCase())) {
-      if (x.isWordLike && x.segment.length >= 2) set.add(x.segment);
-    }
-  } else {
-    for (const m of s.toLowerCase().match(/[a-z0-9_]+/g) || []) set.add(m);
-  }
-  return [...set].sort((a, b) => b.length - a.length);   // 長的先配，避免被短的切斷
-}
-
-// 把 text 寫進 el，命中的詞包成 <span class="gn-hit">
-// 用 DOM API 而非 innerHTML：筆記內容是使用者資料，絕不能直接塞 HTML
-function gnHighlightInto(el, text, terms) {
-  el.empty();
-  if (!terms || !terms.length) { el.setText(text); return; }
-  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  let re;
-  try { re = new RegExp('(' + terms.map(esc).join('|') + ')', 'gi'); }
-  catch (e) { el.setText(text); return; }
-
-  let last = 0, m;
-  while ((m = re.exec(text)) !== null) {
-    if (m[0].length === 0) { re.lastIndex++; continue; }   // 防呆：零長度匹配會無限迴圈
-    if (m.index > last) el.appendText(text.slice(last, m.index));
-    el.createSpan({ cls: 'gn-hit', text: m[0] });
-    last = m.index + m[0].length;
-  }
-  if (last < text.length) el.appendText(text.slice(last));
-}
-
-// 取「命中處的上下文片段」，而不是筆記開頭前幾行。
-// 搜尋時你要看的是「這個詞出現在什麼脈絡」，不是這篇筆記怎麼開頭的。
-function gnSnippet(raw, terms, maxLen) {
-  maxLen = maxLen || 140;
-  const body = gnCleanBody(raw).replace(/\s+/g, ' ').trim();
-  if (!body) return '';
-  if (!terms || !terms.length) return body.slice(0, maxLen);
-
-  const lower = body.toLowerCase();
-  let pos = -1;
-  for (const t of terms) {
-    const i = lower.indexOf(t);
-    if (i >= 0 && (pos < 0 || i < pos)) pos = i;
-  }
-  if (pos < 0) return body.slice(0, maxLen);   // 只命中標題/標籤，內文沒有 → 退回開頭
-
-  const start = Math.max(0, pos - 24);
-  const end = Math.min(body.length, start + maxLen);
-  return (start > 0 ? '…' : '') + body.slice(start, end) + (end < body.length ? '…' : '');
-}
-
-/* ===== 懸浮搜尋（Spotlight 風）=====
-   SuggestModal + GnSearchIndex（BM25，含 PDF）。由指令「🔍 懸浮搜尋」開啟，
-   可在 設定→快捷鍵 綁快捷鍵、手機可加到工具列。
-   ↵ 開啟 / Cmd+↵ 新分頁 / Shift+↵ 把全部結果丟到畫廊卡片牆。 */
-class GnSearchModal extends SuggestModal {
-  constructor(app, plugin) {
-    super(app);
-    this.plugin = plugin;
-    this.setPlaceholder(t('Search notes and PDFs (full-text)…'));
-    this.emptyStateText = t('No matching notes');
-    this.limit = 30;
-    this.modalEl.addClass('gn-search-modal');
-    this.setInstructions([
-      { command: '↑↓', purpose: t('to navigate') },
-      { command: '↵', purpose: t('to open') },
-      { command: 'Cmd/Ctrl+↵', purpose: t('to open in a new tab') },
-      { command: 'Shift+↵', purpose: t('show all results in gallery') },
-    ]);
-    this.scope.register(['Shift'], 'Enter', () => { this.toGallery(); return false; });
-  }
-
-  /* 去抖 150ms：SuggestModal 每個 keystroke 都會叫這支，而 search() 要跑 BM25
-     掃過所有命中文件。打字中途的每一個中間字串都算一次純屬浪費（畫廊內的搜尋列
-     早就有去抖，這裡比照）。做法：等 150ms，期間又有新輸入就直接放棄這一輪。 */
-  async getSuggestions(q) {
-    q = (q || '').trim();
-    this._q = q;
-    if (!q) return [];
-    const seq = (this._seq = (this._seq || 0) + 1);
-    await new Promise((r) => setTimeout(r, 150));
-    if (seq !== this._seq) return [];           // 已經有更新的輸入 → 這輪作廢
-    const idx = this.plugin.search;
-    if (!idx.ready) await idx.ensureReady();   // 惰性建索引（首次 ~1 秒，之後增量）
-    if (seq !== this._seq) return [];
-    // 多撈一些再過濾隱藏資料夾，湊滿 30 筆
-    return idx.search(q, 90).filter((h) => !this.plugin.isHiddenPath(h.path)).slice(0, 30);
-  }
-
-  renderSuggestion(hit, el) {
-    el.addClass('gn-search-sug');
-    const terms = gnHighlightTerms(this._q);
-    const f = this.app.vault.getAbstractFileByPath(hit.path);
-
-    // 左：文字堆疊（標題 / 路徑 / 內文片段）
-    const txt = el.createDiv('gn-search-sug-txt');
-    const t = txt.createDiv('gn-search-sug-title');
-    gnHighlightInto(t, hit.title, terms);
-    if (/\.pdf$/i.test(hit.path)) t.createSpan({ cls: 'gn-search-sug-ext', text: 'PDF' });
-    txt.createDiv({ cls: 'gn-search-sug-path', text: hit.path });
-    // 內文片段：先渲染標題不卡清單，讀到內文再補上（md 才有）
-    if (f instanceof TFile && f.extension === 'md') {
-      const sn = txt.createDiv('gn-search-sug-snippet');
-      this.app.vault.cachedRead(f).then((raw) => {
-        const s = gnSnippet(raw, terms, 90);
-        if (s) gnHighlightInto(sn, s, terms); else sn.remove();
-      }).catch(() => sn.remove());
-    }
-
-    // 右：縮圖（沿用卡片牆的封面邏輯：圖片檔本身 / md 的 cover 或第一張內嵌圖）
-    if (f instanceof TFile) {
-      const src = IMG_EXT.test(f.path)
-        ? this.app.vault.getResourcePath(f)
-        : (f.extension === 'md' ? coverSrc(this.app, this.app.metadataCache.getFileCache(f), f.path) : null);
-      if (src) {
-        const im = el.createEl('img', { cls: 'gn-search-sug-thumb' });
-        im.src = src;
-        im.loading = 'lazy';
-        im.decoding = 'async';
-        im.onerror = () => im.remove();   // 外部圖抓不到就安靜拿掉，不留破圖
-      }
-    }
-  }
-
-  onChooseSuggestion(hit, evt) {
-    this.app.workspace.openLinkText(hit.path, '', !!(evt && (evt.metaKey || evt.ctrlKey)));
-  }
-
-  // Shift+Enter：關閉面板，改在畫廊卡片牆顯示全部結果
-  toGallery() {
-    const q = (this.inputEl.value || '').trim();
-    this.close();
-    if (q) this.plugin.openGallerySearch(q);
-  }
-}
-
-class GnSearchIndex {
-  constructor(app) {
-    this.app = app;
-    this.docs = [];        // id → { path, title, len, mtime }；null = 墓碑（已刪除/已過期）
-    this.byPath = new Map(); // path → id（增量更新時要找回舊 id）
-    // token → 扁平陣列 [id, tf, id, tf, …]
-    // 用扁平陣列而非 Map-of-Map：postings 約 29 萬筆，Map-of-Map 會吃掉上百 MB，手機扛不住
-    this.inv = new Map();
-    this.totalLen = 0;
-    this.live = 0;         // 有效（非墓碑）文件數
-    this.avgLen = 1;
-    this.ready = false;
-    this._buildPromise = null;
-    this.deadLen = 0;        // 墓碑累積的 token 量（估計值，用來決定何時整理 inv）
-    this._modT = new Map();  // path → 去抖計時器（modify 事件）
-    /* 前綴查詢用的排序 token 表（見 _tokenKeys）。
-       inv 有約 29 萬個 key，前綴展開原本每次查詢都對整份做 startsWith，
-       是搜尋 modal 打字卡頓的主因。 */
-    this._keys = null;       // 排序後的 token 陣列
-    this._keysNew = [];      // 新增但尚未併入的 token（線性合併，不重排）
-    this._keysDirty = true;  // true = 下次查詢整份重建
-  }
-
-  /* 排序 token 表：
-       • 整份重建只發生在 build() / compact() 之後（罕見）
-       • 平時新增的 token 累積在 _keysNew，查詢時做一次 O(n+k) 線性合併
-       • 累積太多（>2000）就乾脆整份重排，避免合併成本超過重排 */
-  _tokenKeys() {
-    if (this._keysDirty || !this._keys) {
-      this._keys = [...this.inv.keys()].sort();
-      this._keysNew = [];
-      this._keysDirty = false;
-      return this._keys;
-    }
-    if (this._keysNew.length) {
-      if (this._keysNew.length > 2000) { this._keysDirty = true; return this._tokenKeys(); }
-      const add = [...new Set(this._keysNew)].sort();
-      this._keysNew = [];
-      const a = this._keys, out = new Array(a.length + add.length);
-      let i = 0, j = 0, k = 0;
-      while (i < a.length && j < add.length) out[k++] = a[i] <= add[j] ? a[i++] : add[j++];
-      while (i < a.length) out[k++] = a[i++];
-      while (j < add.length) out[k++] = add[j++];
-      out.length = k;
-      this._keys = out;
-    }
-    return this._keys;
-  }
-
-  /* 前綴查詢：二分找下界，再往後掃到不符為止 → O(log n + k)。
-     ⚠️ sort() 的 UTF-16 碼位順序與 startsWith 一致，同前綴的 key 必為連續區段。 */
-  prefixTokens(prefix, max) {
-    const keys = this._tokenKeys();
-    let lo = 0, hi = keys.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (keys[mid] < prefix) lo = mid + 1; else hi = mid;
-    }
-    const out = [];
-    for (let i = lo; i < keys.length && out.length < max; i++) {
-      if (!keys[i].startsWith(prefix)) break;
-      out.push(keys[i]);
-    }
-    return out;
-  }
-
-  /* ── PDF 內文：借用 text-extractor 外掛的 API（它自帶持久快取，Omnisearch 也是用這支） ── */
-  teApi() {
-    const p = this.app.plugins && this.app.plugins.plugins
-      ? this.app.plugins.plugins['text-extractor'] : null;
-    return p && p.api ? p.api : null;
-  }
-
-  // onlyCached=true：只拿「已經擷取過」的文字（不觸發解析/OCR）→ 建索引時不會卡住。
-  // onlyCached=false：真的去擷取（可能很慢）→ 給「擷取全部 PDF 內文」指令用。
-  async pdfText(f, onlyCached) {
-    const api = this.teApi();
-    if (!api || typeof api.extractText !== 'function') return '';
-    try {
-      if (onlyCached && typeof api.isInCache === 'function') {
-        const cached = await api.isInCache(f);
-        if (!cached) return '';
-      }
-      return (await api.extractText(f)) || '';
-    } catch (e) { return ''; }
-  }
-
-  // 把單一檔案寫進索引（build 與增量更新共用）
-  // md → 檔名/標題/標籤/內文；pdf → 檔名 + （已擷取的）內文
-  async _indexFile(f, opts) {
-    const o = opts || {};
-    let fields;
-
-    if (f.extension === 'pdf') {
-      const text = await this.pdfText(f, o.forcePdf ? false : true);
-      fields = [
-        [f.basename, 8],
-        [text, 1],
-      ];
-    } else {
-      let raw = '';
-      try { raw = await this.app.vault.cachedRead(f); } catch (e) { return; }
-      const cache = this.app.metadataCache.getFileCache(f) || {};
-      // 欄位加權：檔名 8 > 標題/標籤 3 > 內文 1
-      fields = [
-        [f.basename, 8],
-        [(cache.headings || []).map((h) => h.heading).join(' '), 3],
-        [tagsOf(cache).join(' '), 3],
-        [gnCleanBody(raw), 1],
-      ];
-    }
-
-    const tf = new Map();
-    let len = 0;
-    for (const [text, w] of fields) {
-      for (const tok of gnTokenize(text)) {
-        tf.set(tok, (tf.get(tok) || 0) + w);
-        len += w;
-      }
-    }
-
-    const id = this.docs.length;
-    for (const [tok, n] of tf) {
-      let arr = this.inv.get(tok);
-      if (!arr) {
-        arr = []; this.inv.set(tok, arr);
-        if (this._keys) this._keysNew.push(tok);   // 併入排序表（_keys 還沒建就不用記）
-      }
-      arr.push(id, n);
-    }
-    this.docs.push({ path: f.path, title: f.basename, len: len || 1, mtime: f.stat.mtime });
-    this.byPath.set(f.path, id);
-    this.totalLen += len;
-    this.live++;
-    this.avgLen = this.totalLen / Math.max(1, this.live) || 1;
-  }
-
-  /* 把某個 path 的舊資料標成墓碑。
-     這裡**不**立刻去 inv 刪 postings——那要掃全表，每次存檔都掃太貴。
-     改為累計死掉的 token 量（deadLen），累積到一定比例才整理一次（見 maybeCompact）。
-
-     ⚠️ 舊註解寫「一個 session 內編輯次數有限，殘留量可忽略」，這個假設不成立：
-        Obsidian 自動存檔約每 2 秒就發一次 modify，編輯一小時就是上千次重新索引，
-        每次都往 inv 各個 token 陣列 push 一份完整 postings。
-        後果有兩層：(a) 記憶體單調成長、重啟才恢復；
-        (b) IDF 用 df = arr.length / 2，墓碑也被算進 document frequency → 排名逐漸失真。 */
-  _tombstone(path) {
-    const old = this.byPath.get(path);
-    if (old == null) return;
-    const d = this.docs[old];
-    if (d) { this.totalLen -= d.len; this.live--; this.deadLen += d.len; }
-    this.docs[old] = null;
-    this.byPath.delete(path);
-    this.avgLen = this.totalLen / Math.max(1, this.live) || 1;
-  }
-
-  /* 死 postings 佔比過高時整理一次 inv。
-     門檻取「死的比活的還多」且至少 5 萬 token——小 vault 不會沒事就掃全表，
-     長時間編輯的 session 則大約每累積一輪就整理一次。 */
-  maybeCompact() {
-    if (this.deadLen <= Math.max(50000, this.totalLen * 0.5)) return false;
-    this.compact();
-    return true;
-  }
-
-  /* 掃過 inv，就地擠掉指向墓碑的 postings。
-     只重寫陣列、不重新編號 docs——docs 的洞是幾個小物件，相對 postings 可忽略，
-     而重新編號要動到所有 postings 的 id，風險大很多。 */
-  compact() {
-    const docs = this.docs;
-    for (const [tok, arr] of this.inv) {
-      let w = 0;
-      for (let i = 0; i < arr.length; i += 2) {
-        if (!docs[arr[i]]) continue;          // 墓碑 → 丟掉
-        arr[w++] = arr[i]; arr[w++] = arr[i + 1];
-      }
-      if (w === arr.length) continue;         // 這個 token 沒有死 postings
-      if (w === 0) { this.inv.delete(tok); this._keysDirty = true; }   // 整個 token 都沒人用了（Map 迭代中刪除是安全的）
-      else arr.length = w;
-    }
-    this.deadLen = 0;
-  }
-
-  // 要進索引的檔案：全部 md + 全部 pdf
-  // （pdf 的內文只吃 text-extractor「已快取」的部分，建索引時不會去解析／OCR）
-  indexTargets() {
-    const md = this.app.vault.getMarkdownFiles();
-    const pdf = this.app.vault.getFiles().filter((f) => f.extension === 'pdf');
-    return md.concat(pdf);
-  }
-
-  async build(onProgress) {
-    const t0 = Date.now();
-    const files = this.indexTargets();
-    this.docs = []; this.byPath = new Map(); this.inv = new Map();
-    this.totalLen = 0; this.live = 0;
-    this._keys = null; this._keysNew = []; this._keysDirty = true;   // 排序 token 表跟著重來
-
-    for (let i = 0; i < files.length; i++) {
-      await this._indexFile(files[i]);
-      // 每 100 檔讓出 event loop，手機才不會整個卡住
-      if (i % 100 === 99) {
-        if (onProgress) onProgress(i + 1, files.length);
-        await new Promise((r) => setTimeout(r, 0));
-      }
-    }
-    this.ready = true;
-    // 背景把「還沒擷取過」的 PDF 慢慢抽完（不 await：不擋搜尋、不擋 UI）
-    this.warmPdfCache();
-    return { files: this.live, tokens: this.inv.size, ms: Date.now() - t0 };
-  }
-
-  // 惰性建索引：第一次搜尋才建，並且併發呼叫只會建一次
-  ensureReady(onProgress) {
-    if (this.ready) return Promise.resolve(null);
-    if (!this._buildPromise) {
-      this._buildPromise = this.build(onProgress).finally(() => { this._buildPromise = null; });
-    }
-    return this._buildPromise;
-  }
-
-  // 這個副檔名要進索引嗎
-  indexable(file) {
-    return file instanceof TFile && (file.extension === 'md' || file.extension === 'pdf');
-  }
-
-  /* ===== 增量更新：只重建「那一篇」，幾 ms ===== */
-  async onFileChanged(file) {
-    if (!this.ready || !this.indexable(file)) return;
-    this._tombstone(file.path);
-    await this._indexFile(file);
-    this.maybeCompact();
-    // 新加進來的 PDF → 背景把內文抽出來（抽完會自己再索引一次）
-    if (file.extension === 'pdf') this.warmPdfCache();
-  }
-
-  /* modify 專用入口：per-path 去抖。
-     ⚠️ 不能直接接 onFileChanged——自動存檔約每 2 秒一次，而 _indexFile 會
-        cachedRead 整篇再重新斷詞（含 CJK bigram）。編輯一篇長文時等於每 2 秒
-        重新 tokenize 整篇，還每次都在 inv 留下一份死 postings。
-        create / rename 不走這裡（那些是單次事件，要即時生效）。 */
-  onFileModified(file) {
-    if (!this.ready || !this.indexable(file)) return;
-    const p = file.path;
-    clearTimeout(this._modT.get(p));
-    this._modT.set(p, setTimeout(() => {
-      this._modT.delete(p);
-      this.onFileChanged(file);
-    }, 1200));
-  }
-
-  // 外掛卸載時把待觸發的去抖計時器收乾淨
-  disposeTimers() {
-    for (const tm of this._modT.values()) clearTimeout(tm);
-    this._modT.clear();
-  }
-  onFileDeleted(file) {
-    if (!this.ready) return;
-    this._tombstone(file.path);
-  }
-  async onFileRenamed(file, oldPath) {
-    if (!this.ready) return;
-    this._tombstone(oldPath);
-    if (this.indexable(file)) await this._indexFile(file);
-  }
-
-  /* ── 背景暖機：把「還沒擷取過」的 PDF 慢慢抽完，使用者不用做任何事 ──
-     • 只跑「沒在快取裡」的 PDF（絕大多數早就被 Omnisearch 抽過了 → 通常一個都不用跑）
-     • 一次一個、每個之間讓出 event loop 並停 300ms → 不卡 UI
-     • 手機不跑：text-extractor 的快取放在 vault 內（.obsidian/plugins/text-extractor/cache），
-       會經 iCloud 同步過去，手機直接吃現成的，不必自己耗電做 OCR
-     • 抽完就地更新索引 → 下一次搜尋馬上搜得到 */
-  warmPdfCache() {
-    if (this._warming) return;
-    if (document.body.classList.contains('is-mobile')) return;
-    const api = this.teApi();
-    if (!api || typeof api.isInCache !== 'function') return;
-    this._warming = true;
-
-    (async () => {
-      try {
-        const pdfs = this.app.vault.getFiles().filter((f) => f.extension === 'pdf');
-        for (const f of pdfs) {
-          let cached = true;
-          try { cached = await api.isInCache(f); } catch (e) { cached = true; }
-          if (cached) continue;                       // 已經有文字 → 跳過（零成本）
-          await this.pdfText(f, false);               // 真的擷取（只有新 PDF 會走到這）
-          if (this.ready) { this._tombstone(f.path); await this._indexFile(f); }
-          await new Promise((r) => setTimeout(r, 300));   // 節流，別跟使用者搶 CPU
-        }
-      } catch (e) { /* 靜默：暖機失敗不影響搜尋，下次再試 */ }
-      this._warming = false;
-    })();
-  }
-
-  // 「擷取全部 PDF 內文」：真的去跑 text-extractor（可能很慢／會 OCR），
-  // 擷取完就把該檔重新索引。回報進度給呼叫端。
-  async extractAllPdfs(onProgress) {
-    if (!this.teApi()) return { ok: false, reason: t('Text Extractor plugin is not enabled') };
-    const pdfs = this.app.vault.getFiles().filter((f) => f.extension === 'pdf');
-    let done = 0, withText = 0;
-    for (const f of pdfs) {
-      const text = await this.pdfText(f, false);        // false = 真的擷取
-      if (text && text.trim()) withText++;
-      if (this.ready) {                                  // 索引已建 → 立刻更新這一筆
-        this._tombstone(f.path);
-        await this._indexFile(f);
-      }
-      done++;
-      if (onProgress) onProgress(done, pdfs.length);
-      await new Promise((r) => setTimeout(r, 0));        // 讓出 event loop，UI 不卡死
-    }
-    return { ok: true, total: pdfs.length, withText };
-  }
-
-  search(query, limit = 30) {
-    if (!this.ready) return [];
-    const qtoks = gnTokenizeQuery(query);
-    if (!qtoks.length) return [];
-
-    const qCount = new Map();
-    for (const t of qtoks) qCount.set(t, (qCount.get(t) || 0) + 1);
-
-    // 前綴展開：拉丁/數字 token（≥2 字）額外比對「以它開頭」的索引詞——
-    // 打「032」就命中「032c」、打「mag」就命中「magazine」（中文本來就有 bigram 兜底，
-    // 英數沒有 → 以前一定要整個詞打完才搜得到）。展開詞打 0.7 折權重，
-    // 精確命中永遠排前面；每個前綴最多展開 24 個詞，太氾濫的前綴自然被擋住。
-    const qWeight = new Map();
-    for (const tk of qCount.keys()) qWeight.set(tk, 1);
-    for (const tk of [...qCount.keys()]) {
-      if (!/^[a-z0-9_]{2,}$/.test(tk)) continue;
-      /* 以前這裡對整份 inv（約 29 萬 key）跑 startsWith，每次查詢一輪。
-         改走排序表的二分下界 → O(log n + k)。多抓幾個是因為要扣掉
-         「長度相同」與「查詢已含」的 key，扣完再取前 24 個。 */
-      let added = 0;
-      for (const key of this.prefixTokens(tk, 48)) {
-        if (added >= 24) break;
-        if (key.length > tk.length && !qCount.has(key)) {
-          qCount.set(key, 1);
-          qWeight.set(key, 0.7);
-          added++;
-        }
-      }
-    }
-
-    const N = Math.max(1, this.live);
-    const k1 = 1.2, b = 0.75;         // BM25 標準參數
-    const scores = new Map();
-
-    for (const [t, qn] of qCount) {
-      const arr = this.inv.get(t);
-      if (!arr) continue;
-      const df = arr.length / 2;
-      // 出現在 >60% 文件的詞（「的」「是」…）沒有鑑別力，跳過：既拖慢又污染排名
-      if (df > N * 0.6) continue;
-      const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
-      const w = qWeight.get(t) || 1;
-      for (let i = 0; i < arr.length; i += 2) {
-        const id = arr[i], freq = arr[i + 1];
-        const d = this.docs[id];
-        if (!d) continue;               // 墓碑：已刪除或已被新版本取代
-        const s = idf * (freq * (k1 + 1)) / (freq + k1 * (1 - b + b * d.len / this.avgLen)) * qn * w;
-        scores.set(id, (scores.get(id) || 0) + s);
-      }
-    }
-
-    // 注意：上面已經對「所有」命中的文件算過分數了。
-    // limit 只是最後切一刀（顯示用），不影響搜尋範圍。limit <= 0 = 全部回傳。
-    const ranked = [...scores.entries()].sort((a, c) => c[1] - a[1]);
-    const out = (limit && limit > 0) ? ranked.slice(0, limit) : ranked;
-    return out.map(([id, score]) => Object.assign({ score }, this.docs[id]));
-  }
-}
+/* 全文搜尋（斷詞、摘要、高亮、GnSearchModal、GnSearchIndex）已搬到 search.js（2026-11-24）。
+   search.js 不能反過來 require 這支（會循環依賴），所以它要用的 coverSrc、tagsOf、IMG_EXT
+   在這裡注入。必須放在這個位置：IMG_EXT 是上方的 const，提早呼叫會撞到 TDZ 而丟 ReferenceError；
+   而搜尋相關程式都在執行期（onload、渲染時）才會用到，模組載入到這裡時已經注入完成。 */
+initSearch({ coverSrc, tagsOf, IMG_EXT });
 
 class GalleryPlugin extends Plugin {
   async onload() {
@@ -6344,6 +5949,15 @@ class GalleryPlugin extends Plugin {
     this.registerDomEvent(document, 'visibilitychange', onVisibility);
     this.registerDomEvent(window, 'focus', onVisibility);
     this.register(() => { clearTimeout(this._pullT1); clearTimeout(this._pullT2); });
+    /* 關閉 Obsidian 走 'quit'（比照 linkcard.js）：加進 tasks 的非同步工作 Obsidian 會等它完成，
+       比只靠 onunload（不被等待）可靠。寫出的內容與順序跟 onunload 同一套（flushPending），
+       兩者先後觸發也只會排隊、不會並行寫同一個檔。API 不存在時安靜略過。 */
+    try {
+      this.registerEvent(this.app.workspace.on('quit', (tasks) => {
+        if (tasks && typeof tasks.add === 'function') tasks.add(() => this.flushPending());
+        else this.flushPending();
+      }));
+    } catch (e) {}
     setLang(this.state.lang || '');   // i18n：''=跟隨 Obsidian 介面語言
 
     // 註冊外掛專屬圖示（必須在 registerView / addRibbonIcon 之前）
@@ -6364,7 +5978,10 @@ class GalleryPlugin extends Plugin {
 
     this.addCommand({
       id: 'open-gallery-navigator',
-      name: t('Open Gallery Navigator'),
+      /* 2026-11-24：名稱不再含外掛名 —— Obsidian 會自動在前面加「Gallery Navigator: 」，
+         以前會顯示成「Gallery Navigator: Open Gallery Navigator」。
+         ⚠️ id 不可改：使用者的快捷鍵是綁在 id 上的。 */
+      name: t('Open'),
       callback: () => this.activateView(),
     });
     // 懸浮搜尋：可在 設定→快捷鍵 綁快捷鍵；手機可加到工具列快捷按鈕
@@ -6541,9 +6158,13 @@ class GalleryPlugin extends Plugin {
   // 筆記內的 <img> 對應回 vault 檔案（本機圖才有；外部網址圖回 null）
   /* 交換圖片（2026-07-20）：把「筆記裡指向 oldFile 的那個嵌入」換成 newFile。
      ⚠️ 不能用字串盲取代——同一則筆記可能嵌入同一張圖多次，也可能有 ![[a.png|300]] / ![alt](path) 多種語法。
-     做法：用 metadataCache 的 embeds 取得**精確位置**（position.offset），只改那一段；
+     做法：用 metadataCache 的 embeds 取得**精確位置**（position.start.offset / position.end.offset），只改那一段；
      並保留原本的顯示參數（|300 之類）與語法形式（wiki / markdown）。
-     nth = 這是該筆記裡「第幾個指向 oldFile 的嵌入」（由 DOM 推算，見 imgEmbedIndex）。 */
+     nth = 這是該筆記裡「第幾個指向 oldFile 的嵌入」（由 DOM 推算，見 imgEmbedIndex）。
+     2026-11-24：之前讀的是 position.offset.start（不存在的屬性），每次都丟例外 →「交換失敗」。
+       改成正確的 position.start.offset；寫入改用 vault.process，在回呼裡對「當下讀到的內容」替換，
+       並先確認那段仍是指向舊圖的嵌入（偏移量來自上次解析，檔案若已被改過就會錯位），
+       不符就整個放棄——比照 renameTagInBody，寧可不改也不要改壞內文。 */
   async swapImage(note, oldFile, newFile, nth) {
     try {
       const cache = this.app.metadataCache.getFileCache(note) || {};
@@ -6554,11 +6175,13 @@ class GalleryPlugin extends Plugin {
       });
       if (!embeds.length) { new Notice(t('Could not locate this image in the note')); return; }
       const target = embeds[Math.min(nth || 0, embeds.length - 1)];
-
-      const raw = await this.app.vault.read(note);
-      const from = target.position.offset.start;
-      const to = target.position.offset.end;
-      const orig = raw.slice(from, to);
+      const pos = target.position || {};
+      const from = pos.start && pos.start.offset;
+      const to = pos.end && pos.end.offset;
+      if (typeof from !== 'number' || typeof to !== 'number' || to <= from) {
+        new Notice(t('Could not locate this image in the note')); return;
+      }
+      const oldLp = String(target.link || '').split('#')[0].split('|')[0].trim();
 
       // 沿用原本的顯示參數（|300、|left 之類）
       const pipe = String(target.link || '').includes('|')
@@ -6566,13 +6189,36 @@ class GalleryPlugin extends Plugin {
         : '';
       // 新的連結文字：用官方 API，同名檔會自動帶路徑避免撞名
       const linktext = this.app.metadataCache.fileToLinktext(newFile, note.path);
-      // 維持原語法形式：![alt](path) 保持 markdown、其餘用 wikilink
-      const isMd = /^!\[[^\]]*\]\(/.test(orig);
-      const replacement = isMd
-        ? '![' + (orig.match(/^!\[([^\]]*)\]/) || ['', ''])[1] + '](' + encodeURI(linktext) + ')'
-        : '![[' + linktext + pipe + ']]';
 
-      await this.app.vault.modify(note, raw.slice(0, from) + replacement + raw.slice(to));
+      // 確認切出來的那段真的是「指向舊圖的嵌入」：以 ![ 開頭，且含舊圖的連結文字
+      // （markdown 語法的路徑可能是 %20 編碼過的，解碼後再比一次）
+      const looksRight = (seg) => {
+        if (!seg.startsWith('![')) return false;
+        if (target.original && seg === target.original) return true;
+        if (!oldLp) return false;
+        if (seg.includes(oldLp)) return true;
+        try { return decodeURI(seg).includes(oldLp); } catch (e) { return false; }
+      };
+      const rewrite = (data) => {
+        const orig = data.slice(from, to);
+        if (!looksRight(orig)) return null;      // 快取過期，位置已不對
+        // 維持原語法形式：![alt](path) 保持 markdown、其餘用 wikilink
+        const isMd = /^!\[[^\]]*\]\(/.test(orig);
+        const replacement = isMd
+          ? '![' + (orig.match(/^!\[([^\]]*)\]/) || ['', ''])[1] + '](' + encodeURI(linktext) + ')'
+          : '![[' + linktext + pipe + ']]';
+        return data.slice(0, from) + replacement + data.slice(to);
+      };
+
+      let ok = true;
+      if (this.app.vault.process) {
+        await this.app.vault.process(note, (data) => { const r = rewrite(data); if (r === null) { ok = false; return data; } return r; });
+      } else {
+        const data = await this.app.vault.read(note);
+        const r = rewrite(data);
+        if (r === null) ok = false; else await this.app.vault.modify(note, r);
+      }
+      if (!ok) { new Notice(t('The note changed since it was last indexed — reopen it and try again')); return; }
       new Notice(t('Swapped to {{name}}', { name: newFile.name }));
     } catch (e) {
       new Notice(t('Swap failed: {{msg}}', { msg: e && e.message ? e.message : e }));
@@ -6805,6 +6451,13 @@ class GalleryPlugin extends Plugin {
       this.app.workspace.getLeavesOfType(VIEW_TYPE).forEach((leaf) => {
         const view = leaf.view;
         if (!(view instanceof GalleryView) || view.drag) return;
+        /* 手機排序拖曳中：不能現在重畫（會把手指底下的把手換掉），記下來放開後補畫。
+           pullExternalState（回到前景第 4／15 秒讀別台裝置的設定）、_persistNow、
+           iCloud 同步進檔觸發的 vault 事件都走這裡，一處擋住就全部涵蓋。 */
+        if (view._treeReordering) {
+          view._reorderDeferred = Object.assign(view._reorderDeferred || {}, { render: true });
+          return;
+        }
         /* 畫廊收在側欄、或所在分頁沒被選到時（display:none → clientWidth 0），
            重建工具列＋左樹＋首批卡片的 DOM 成本是白付的：Masonry 會因為量不到寬度
            提早 return，排版根本沒做。ig-sync 一次下載 50 張圖就是 50 批白工。
@@ -7216,8 +6869,35 @@ class GalleryPlugin extends Plugin {
     this._ogSaveT = setTimeout(() => { this._writeOgIndex(); }, 800);
   }
 
+  /* ⚠️ _ogIndexOk 為 false（啟動時讀索引失敗）時**禁止**把索引寫回磁碟（2026-11-24）。
+     以前的連鎖：讀檔失敗 → 記憶體索引是空的 → 這次只要抓到一張圖就把「幾乎空」的索引寫回去
+     → 下次啟動讀檔成功、_ogIndexOk 為 true，保險絲只擋「一張都沒有」→ 其餘圖全被當孤兒刪光。
+     寫入前先再讀一次磁碟：這次讀得到（暫時性錯誤，例如 iCloud 還沒下載完）就把磁碟上的項目
+     併回來（記憶體裡這次新抓的優先），恢復正常；讀不到或解析失敗就維持不寫，
+     這次工作階段新抓的圖下次啟動會被當孤兒，交給 pruneOgCache 的比例保險絲把關。 */
+  async _recoverOgIndex() {
+    try {
+      const a = this.app.vault.adapter;
+      const p = this.ogCacheDir() + '/index.json';
+      const disk = (await a.exists(p)) ? (JSON.parse(await a.read(p)) || {}) : {};
+      if (!isPlainObject(disk)) return false;
+      // 就地合併、不換物件：抓圖中的 fetchOgImage 手上握著的是同一個 idx 參照
+      const mem = this._ogIndex || (this._ogIndex = {});
+      for (const k of Object.keys(disk)) { if (!Object.prototype.hasOwnProperty.call(mem, k)) mem[k] = disk[k]; }
+      this._ogIndexOk = true;
+      return true;
+    } catch (e) { return false; }
+  }
+
   async _writeOgIndex() {
     this._ogDirty = 0;
+    if (!this._ogIndexOk && !(await this._recoverOgIndex())) {
+      if (!this._ogWriteBlockedWarned) {
+        this._ogWriteBlockedWarned = true;
+        console.warn('[Gallery Navigator] og-cache/index.json could not be read at startup; not overwriting it this session.');
+      }
+      return;
+    }
     try {
       const a = this.app.vault.adapter;
       const dir = this.ogCacheDir();
@@ -7259,7 +6939,13 @@ class GalleryPlugin extends Plugin {
         delete og[k];
       }
       this.saveOgIndex();
+      /* 2026-11-24：刪圖檔前確認沒有其他索引項目還指向同一檔名。
+         舊版檔名只由筆記路徑決定，改名後的筆記與後來同路徑的新筆記可能共用一個檔名，
+         刪掉其中一篇就會把另一篇的預覽圖一起刪掉。 */
+      const stillUsed = new Set();
+      for (const rec of Object.values(og)) { if (rec && rec.file) stillUsed.add(rec.file); }
       for (const fname of files) {
+        if (stillUsed.has(fname)) continue;
         try {
           const p = this.ogCacheDir() + '/' + fname;
           if (await a.exists(p)) await a.remove(p);
@@ -7311,7 +6997,10 @@ class GalleryPlugin extends Plugin {
           解析失敗時索引是空的，照掃會把整個資料夾刪光。
        ② 有任務在飛就整輪跳過：正在下載的圖還沒寫進索引，會被誤判成孤兒。
        ③ keep 在 list() **之後**才蒐集，縮小「快照後才落地的新圖」這個競態窗。
-       ④ 保險絲：索引一張圖都沒有、資料夾卻有一堆檔案 → 一定是哪裡不對，不動手。 */
+       ④ 保險絲：索引一張圖都沒有、資料夾卻有一堆檔案 → 一定是哪裡不對，不動手。
+       ⑤ 比例保險絲（2026-11-24）：要刪的檔超過現有圖檔的一半 → 也不動手，只記一筆警告。
+          ④ 只擋「索引全空」，擋不住「索引只剩幾筆」（例如之前某次讀檔失敗後寫回了幾乎空的索引）。
+          正常情況下孤兒很少：刪筆記時 forgetCachedFor 已經同步把圖刪了。 */
   async pruneOgCache() {
     if (!this._ogIndexOk) return 0;                                    // ①
     if (this.ogGate && (this.ogGate.busy || this.ogGate.queue.length)) return 0;   // ②
@@ -7332,32 +7021,57 @@ class GalleryPlugin extends Plugin {
         if (rec && rec.file) keep.add(rec.file);
       }
       if (!keep.size && files.length > 2) return 0;                    // ④
+      const doomed = files.filter((f) => !keep.has(f.split('/').pop()));
+      if (doomed.length > 2 && doomed.length > files.length / 2) {    // ⑤
+        console.warn('[Gallery Navigator] og-cache prune skipped: ' + doomed.length + ' of ' + files.length
+          + ' images are not in the index, which looks like a damaged index rather than real orphans.');
+        return 0;
+      }
       let removed = 0;
-      for (const f of files) {
-        if (keep.has(f.split('/').pop())) continue;
+      for (const f of doomed) {
         try { await a.remove(f); removed++; } catch (e) {}
       }
       return removed;
     } catch (e) { return 0; }
   }
 
+  /* 把還在去抖窗裡的狀態與四個索引立刻寫出（onunload 與 workspace 'quit' 共用）。
+     狀態最先送：它最小也最重要，以前排在四個索引後面，前面任何一個慢了就輪不到它。
+     Obsidian 不會等 async 的 onunload 跑完，所以順序就是優先權。
+
+     ⚠️ 多次呼叫一律**排隊**，不並行：關閉 App 時可能先走 'quit' 再走 onunload，
+        兩輪若同時對同一個索引檔 adapter.write，桌機底層是 fs.writeFile，
+        同檔並行寫入不保證完整，最壞會留下半截 JSON。
+        排隊後第二輪看到的 dirty 旗標已被第一輪清掉 → 索引不會重寫；
+        狀態那份再寫一次也只是同樣的內容（_persistNow 沒變動就不碰 data.json）。 */
+  flushPending() {
+    const run = async () => {
+      clearTimeout(this._saveT);
+      this._saveT = null;
+      const stateSaved = this.persistState();
+      await this.flushDimIndex();                     // 長寬比索引改成閒置才寫 → 這裡要補刷
+      await this.flushCardHeights();                  // 卡片高度索引同理
+      /* og 圖與縮圖：圖片檔已落地、索引卻還卡在去抖窗（800ms／1500ms）裡就被停用／更新的話，
+         下次啟動索引對不上 → 重抓重做、舊檔成孤兒。兩者都要補刷。 */
+      await this.flushOgIndex();
+      if (this.thumbs) { try { await this.thumbs.flush(); } catch (e) {} }
+      await stateSaved;
+    };
+    // 沒有上一輪在跑 → 同步開跑（狀態的寫入在這次呼叫內就送出）；有 → 接在它後面
+    const prev = this._flushQ;
+    const q = (prev ? prev.then(run) : run()).catch(() => {});
+    this._flushQ = q;
+    q.then(() => { if (this._flushQ === q) this._flushQ = null; });
+    return q;
+  }
+
   async onunload() {
     // 停用外掛 → 立刻還原抽屜外觀（我們改的是宿主的元素，不能留下痕跡）
     document.body.removeClass('gn-drawer-skin');
-    /* 卸載前把尚未寫入的狀態刷出去。
-       狀態最先送：它最小也最重要，以前排在四個索引後面，前面任何一個慢了就輪不到它。
-       Obsidian 不會等 async 的 onunload 跑完，所以順序就是優先權。 */
-    clearTimeout(this._saveT);
-    this._saveT = null;
-    const stateSaved = this.persistState();
+    // 卸載前把尚未寫入的狀態刷出去（順序見 flushPending）
+    const flushed = this.flushPending();
     if (this.search) this.search.disposeTimers();   // modify 去抖的待觸發計時器
-    await this.flushDimIndex();                     // 長寬比索引改成閒置才寫 → 這裡要補刷
-    await this.flushCardHeights();                  // 卡片高度索引同理
-    /* og 圖與縮圖：圖片檔已落地、索引卻還卡在去抖窗（800ms／1500ms）裡就被停用／更新的話，
-       下次啟動索引對不上 → 重抓重做、舊檔成孤兒。兩者都要補刷。 */
-    await this.flushOgIndex();
-    if (this.thumbs) { try { await this.thumbs.flush(); } catch (e) {} }
-    await stateSaved;
+    await flushed;
   }
 
   async activateView() {

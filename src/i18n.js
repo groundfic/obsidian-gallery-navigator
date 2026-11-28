@@ -221,8 +221,9 @@ const ZH_TW = {
   'Skipped {{n}} note(s) — reopen them and try again': '有 {{n}} 則筆記因為索引不同步被跳過，重新開啟後再試一次',
   'Action failed: {{msg}}': '操作失敗：{{msg}}',
   'Image lightbox actions': '圖片放大檢視的動作膠囊',
-  'Adds a floating action bar (copy, visual search, reveal in Finder) to the image lightbox Obsidian shows when you click an image. Turn this off if a future Obsidian update changes the lightbox and the bar misbehaves.':
-    '在 Obsidian 點圖片放大時，於畫面底部加一條浮動動作列（複製、找相似、在 Finder 顯示）。Obsidian 沒有提供 lightbox 的擴充 API，日後改版若導致這條動作列異常，把它關掉即可。',
+  // 2026-11-24：說明改成與現況一致 ——「找相似」08-11 就移除了，「Finder」在 Windows 上也不對
+  'Adds a floating action bar to the image lightbox Obsidian shows when you click an image: copy the image, and on desktop, reveal it in your system file manager. Turn this off if a future Obsidian update changes the lightbox and the bar misbehaves.':
+    '在 Obsidian 點圖片放大時，於畫面底部加一條浮動動作列：複製圖片，桌機另可在系統中顯示。Obsidian 沒有提供 lightbox 的擴充 API，日後改版若導致這條動作列異常，把它關掉即可。',
 
   // ── Canvas：圖片轉筆記（2026-08-05）──
   'Convert to note (embed image)': '轉成筆記（內嵌這張圖）',
@@ -286,6 +287,58 @@ const ZH_TW = {
     '網址在貼進筆記的當下就已經去掉追蹤參數，不必事後再淨化。從網頁複製的排版內容不受影響（仍照常轉成 Markdown）。',
   'Parameters to always keep': '永遠保留的參數',
   'Comma separated. Never removed, even if blacklisted. Wins over everything else.': '用逗號分隔。列在這裡的參數絕不刪除，優先權最高。',
+
+  /* ── 以下為 2026-11-24 補齊：程式早就用了 t()，字典卻沒有 → 中文介面會冒出英文。
+        tests/i18n.test.js 會擋下之後再漏的。 ── */
+  // 交換圖片
+  'The note changed since it was last indexed — reopen it and try again': '筆記在上次建立索引後有變動，重新開啟後再試一次',
+  // ── 圖片預覽（Canvas）──
+  'Preview hovered or selected image': '預覽游標下或已選取的圖片',
+  'Related': '相關圖片',
+  'Image': '圖片',
+  'PNG conversion failed': '轉成 PNG 失敗',
+  'Image not loaded yet': '圖片尚未載入完成',
+  // 圖片預覽設定頁
+  'Click an image to open the preview': '點擊圖片開啟預覽',
+  'Desktop: double-click (single click keeps native behavior). Mobile: single tap in notes, double tap on Canvas':
+    '桌機：雙擊（單擊維持原生行為）。手機：筆記內點一下、Canvas 上點兩下',
+  'Press Space to open the preview': '按 Space 開啟預覽',
+  'Press Space while hovering an image (or with an image node selected on Canvas)': '游標停在圖片上（或在 Canvas 選取圖片節點）時按 Space',
+  'Show action buttons': '顯示動作按鈕',
+  'Copy / open-in-system buttons in the preview window': '預覽視窗裡的「複製」與「在系統中顯示」按鈕',
+  'Background blur': '背景模糊',
+  'Turn off on low-end devices for better performance': '效能較差的裝置可以關掉，換取流暢度',
+  'Excluded images (CSS selectors)': '排除的圖片（CSS 選擇器）',
+  'Images matching these selectors will not trigger the preview': '符合這些選擇器的圖片不會觸發預覽',
+  'MOC note for related images': '相關圖片的 MOC 筆記',
+  'Grouped by ## headings; the sidebar shows other images in the same group. Empty = sidebar off':
+    '依 ## 標題分組，側欄會顯示同一組的其他圖片。留空＝不顯示側欄',
+  'Number of related images in the sidebar': '側欄顯示的相關圖片數量',
+  // ── 連結卡片 ──
+  'Link cards: moved {{n}} images from data.json to images/': '連結卡片：已把 {{n}} 張圖片從 data.json 搬到 images/',
+  'Insert post text when pasting Threads / Instagram links': '貼上 Threads / Instagram 連結時一併插入貼文內容',
+  'When off, only the bare link is kept': '關閉時只保留連結本身',
+  'Keep native YouTube embeds on Canvas': 'Canvas 上保留 YouTube 原生內嵌',
+  'On = playable iframe; off = link card. Reopen the Canvas after switching': '開啟＝可直接播放的內嵌影片；關閉＝連結卡片。切換後重新開啟 Canvas 才會生效',
+  'Takes effect after reopening the Canvas': '重新開啟 Canvas 後生效',
+  'Clear link card cache': '清除連結卡片快取',
+
+  /* ── 2026-11-24 補齊（二）：當天稍早的修正新增的字串，以及 peek.ts / linkcard.js 原本沒包 t() 的字串 ── */
+  // 連結卡片
+  'Post text not inserted: the note was switched': '筆記已切換，未插入貼文內文',
+  'Link Card Preview: cache cleared.': '連結卡片：快取已清除',
+  'YouTube display setting changed. Reopen the canvas to apply it.': 'YouTube 顯示設定已變更，重新開啟 Canvas 後生效',
+  'Open link': '開啟連結',
+  'Edit URL': '編輯網址',
+  // 圖片預覽（Canvas）
+  'Close (Esc / Space)': '關閉（Esc / Space）',
+  'Could not copy this image': '無法複製這張圖片',
+  // 畫廊
+  '(some references could not be verified)': '（部分引用無法確認，預設不勾選）',
+  '1 column': '1 欄',
+  'Fetch link preview images for cards': '卡片牆自動抓取連結預覽圖',
+  'Notes without a cover that contain a web link (the frontmatter source, or the first http link in the body) download that page\'s preview image when their card scrolls into view. This contacts the linked website. Turn off to keep the card wall offline; images already cached still show.':
+    '沒有封面但含有網址的筆記（frontmatter 的 source，或內文第一個 http 連結），卡片捲進畫面時會下載該網頁的預覽圖，這會連線到該網站。關閉後卡片牆不會連網，已快取的圖照常顯示。',
 };
 
 const LANGS = { 'zh-TW': ZH_TW, zh: ZH_TW, 'zh-cn': ZH_TW };
@@ -300,4 +353,5 @@ function t(key, vars) {
   return s;
 }
 
-module.exports = { t, setLang, currentLang, isZh };
+// ZH_TW 匯出給 tests/i18n.test.js 比對「程式用到的 key 是否都有翻譯」（2026-11-24）；執行期沒有人讀它
+module.exports = { t, setLang, currentLang, isZh, ZH_TW };

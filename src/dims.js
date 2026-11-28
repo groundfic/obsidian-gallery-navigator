@@ -127,4 +127,90 @@ class DimPrefetcher {
   }
 }
 
-module.exports = { DimPrefetcher };
+/* ===== 從檔頭讀像素尺寸（2026-11-16）=====
+ *
+ * 給「位元組已經整份在記憶體裡」的場合用（og-cache 下載完、落地前）。
+ * 上面 DimPrefetcher 不解檔頭的理由是「adapter 沒有範圍讀取、整檔讀進來太貴」，
+ * 這裡位元組已經在手上，讀幾十個位元組就知道寬高，不必為此多解碼一次點陣圖。
+ *
+ * 支援 JPEG（含 progressive）、PNG、GIF、WebP（VP8／VP8L／VP8X）。
+ * 其餘格式（AVIF、BMP、SVG、HTML 錯誤頁……）或檔頭殘缺 → 回 null，
+ * 呼叫端要把 null 當成「不知道尺寸」，退回只看檔案大小的舊規則。
+ * 純函式、不碰 DOM，node 可以直接測（tests/og-downscale.test.js）。
+ *
+ * 回傳 { w, h, type }；w、h 是檔頭記載的像素數，不含 EXIF 旋轉
+ * （旋轉只會對調寬高，長邊不變；需要真實方向的場合請另外處理）。 */
+function imageSizeFromBytes(input) {
+  try {
+    const b = input instanceof Uint8Array ? input
+      : input instanceof ArrayBuffer ? new Uint8Array(input)
+      : (input && input.buffer instanceof ArrayBuffer) ? new Uint8Array(input.buffer, input.byteOffset || 0, input.byteLength)
+      : null;
+    if (!b || b.length < 24) return null;
+    const be16 = (i) => (b[i] << 8) | b[i + 1];
+    const le16 = (i) => b[i] | (b[i + 1] << 8);
+    const be32 = (i) => ((b[i] << 24) >>> 0) + (b[i + 1] << 16) + (b[i + 2] << 8) + b[i + 3];
+    const le24 = (i) => b[i] | (b[i + 1] << 8) | (b[i + 2] << 16);
+    const ascii = (i, n) => String.fromCharCode.apply(null, b.subarray(i, i + n));
+    const ok = (w, h, type) => (w > 0 && h > 0 ? { w, h, type } : null);
+
+    // PNG：簽章 8 bytes，第一個 chunk 必須是 IHDR（寬高各 4 bytes、big-endian）
+    if (b[0] === 0x89 && ascii(1, 3) === 'PNG') {
+      if (ascii(12, 4) !== 'IHDR') return null;   // Apple 的 CgBI 變體等：不猜
+      return ok(be32(16), be32(20), 'png');
+    }
+    // GIF：邏輯畫面寬高（little-endian）
+    if (ascii(0, 4) === 'GIF8') return ok(le16(6), le16(8), 'gif');
+    // WebP：RIFF....WEBP + 第一個 chunk
+    if (ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WEBP') {
+      const fourcc = ascii(12, 4);
+      if (fourcc === 'VP8 ') {
+        // 有損：frame tag 3 bytes 後接起始碼 9D 01 2A，再來是 14-bit 寬高（高 2 bit 是縮放旗標）
+        if (b.length < 30 || b[23] !== 0x9d || b[24] !== 0x01 || b[25] !== 0x2a) return null;
+        return ok(le16(26) & 0x3fff, le16(28) & 0x3fff, 'webp');
+      }
+      if (fourcc === 'VP8L') {
+        // 無損：簽章 0x2F 後 14-bit (寬-1)、14-bit (高-1)，位元緊密排列
+        if (b[20] !== 0x2f) return null;
+        const bits = (b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24)) >>> 0;
+        return ok((bits & 0x3fff) + 1, ((bits >>> 14) & 0x3fff) + 1, 'webp');
+      }
+      if (fourcc === 'VP8X') {
+        // 延伸格式（動畫、透明、EXIF）：24-bit (畫布寬-1)、(畫布高-1)
+        if (b.length < 30) return null;
+        return ok(le24(24) + 1, le24(27) + 1, 'webp');
+      }
+      return null;
+    }
+    // JPEG：逐段跳 marker，找第一個 SOFn（baseline C0、progressive C2……）
+    if (b[0] === 0xff && b[1] === 0xd8) {
+      let i = 2;
+      while (i + 9 < b.length) {
+        if (b[i] !== 0xff) return null;              // 段落沒對齊 → 檔案壞了，不猜
+        const m = b[i + 1];
+        if (m === 0xff) { i++; continue; }           // 填充用的 0xFF
+        if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue; }   // 沒有長度欄位的 marker
+        if (m === 0xd9 || m === 0xda) return null;   // 影像結束／開始掃描了還沒看到 SOF
+        const len = be16(i + 2);
+        if (len < 2) return null;
+        // SOF0–SOF15，排除 C4（DHT）、C8（JPG 保留）、CC（DAC）
+        if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+          return ok(be16(i + 7), be16(i + 5), 'jpeg');
+        }
+        i += 2 + len;
+      }
+      return null;
+    }
+    return null;
+  } catch (e) { return null; }
+}
+
+/* 「要不要縮」的判斷（2026-11-16，og-cache 用）：檔案超過 maxBytes，或長邊超過 maxEdge。
+   size 是 imageSizeFromBytes 的結果；null（不知道尺寸）時只看檔案大小 —— 就是改版前的規則，
+   解析失敗最多退回舊行為，不會因此多縮或少縮。 */
+function exceedsImageBudget(byteLength, size, maxBytes, maxEdge) {
+  if (byteLength > maxBytes) return true;
+  return !!(size && Math.max(size.w, size.h) > maxEdge);
+}
+
+module.exports = { DimPrefetcher, imageSizeFromBytes, exceedsImageBudget };

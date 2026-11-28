@@ -160,14 +160,9 @@
 	border-bottom: 1px solid var(--background-modifier-border);
 }
 
-/* 桌機：標題列可拖曳移動整個視窗 */
-.image-peek-overlay .qp-header.qp-draggable {
-	cursor: grab;
-	user-select: none;
-}
-.image-peek-overlay .qp-header.qp-draggable:active {
-	cursor: grabbing;
-}
+/* （2026-11-24 移除）.qp-header.qp-draggable 與它的 :active（標題列拖曳游標）：
+   Peek 改成全螢幕 lightbox 後不再綁標題列拖曳（見 peek.ts 建立 .qp-header 處），
+   src 的 JS／TS 已沒有任何地方產生 qp-draggable。 */
 
 .image-peek-overlay .qp-title {
 	flex: 1;
@@ -300,7 +295,9 @@
 	cursor: pointer;
 	transition: transform 0.12s ease;
 }
-.image-peek-overlay .qp-related-cell:hover {
+/* 手機也會顯示這排格子（見下方 .is-mobile … .qp-related-grid），觸控的 :hover 點過會黏住放大
+   → 只給桌機。:where() 特異度為 0，規則先後與原本相同。 */
+:where(body:not(.is-mobile)) .image-peek-overlay .qp-related-cell:hover {
 	transform: scale(1.04);
 }
 .image-peek-overlay .qp-related-thumb {
@@ -442,80 +439,8 @@
 }
 
 
-/* 主體：左＝原圖，中＝分隔桿，右＝結果 */
-
-
-/* 左欄：原始查詢圖 */
-
-
-/* 可拖曳分隔桿 */
-
-
-/* 右欄：結果（捲動容器） */
-
-
-/* 手機：用一個下滑箭頭取代整行說明文字 */
-
-
-/* 主題關鍵字 chips */
-
-
-/* 瀑布流（高度由 JS 計算，這裡只給外觀） */
-
-
-/* 格子上的動作：暗色遮罩蓋滿整格，兩顆圓鈕置中
-   （桌機 hover 浮現；手機點格子後顯示） */
-
-
-/* 手機沒有 hover：點格子後才顯示（再點一次收起） */
-
-
-/* 手機：加大點擊面積 */
-
-
-/* 無限捲動的載入提示與哨兵 */
-
-
-/* 手機：第二層同樣滿版，且同樣黑底（與預覽層一致） */
-
-
-/* 黑底上的文字與格子 */
-
-
-/* 手機：原圖已被移進捲動區頂端，分隔桿失去意義 */
-
-
-/* GIF 角標：探測到原檔 gif 時才出現（與 Gallery Navigator 同步） */
-
-
-/* 面板本身已是毛玻璃 → 背幕不要再糊一次（會變兩層模糊、整片死灰）。
-   濃度對齊 Obsidian 的 .modal-bg：主題（Velocity）把遮罩壓到約 1/4 濃度，
-   這裡用 color-mix 減半 alpha 得到同樣的淡遮罩，透過半透明面板看才不會偏暗。 */
-
-
-/* 標題列 → 拆掉 bar 的樣子：關閉鈕移到右上角，標題變成 GN 那顆小灰字 */
-
-
-/* 主體：原圖與結果區拉開 26px */
-
-
-/* 左：原圖（186px、隨捲動固定） */
-
-
-/* 中：可拖曳分隔桿 */
-
-
-/* 右：結果捲動區 */
-
-
-/* 主題關鍵字 chips */
-
-
-/* 結果格子：GN 的格子 hover 不放大，只壓黑跳按鈕 */
-
-
-/* 無限捲動的載入字 */
-
+/* （2026-11-24 移除）舊的「原圖｜分隔桿｜結果」面板留下的 24 段空標題註解：
+   規則本體早已刪除，只剩標題、底下沒有任何選擇器。 */
 
 /* ═══════════════════════════════════════════════════════════════════
    桌機：預覽面板（第一層）也做成半透明毛玻璃，與主題的 modal 一致

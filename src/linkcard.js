@@ -2,7 +2,9 @@
 
 const { Plugin, MarkdownView, Menu, Notice, requestUrl, editorLivePreviewField, Platform, PluginSettingTab, Setting } = require('obsidian');
 const { t } = require('./i18n.js');
-const { cleanUrl, isMetaShortUrl, resolveShortUrl, primeShortUrl, canonicalFromHtml } = require('./cleanlink.js');
+const { cleanUrl, cleanText, isMetaShortUrl, resolveShortUrl, primeShortUrl, canonicalFromHtml } = require('./cleanlink.js');
+// 圖片「要不要縮」沿用 og-cache 的同一套判斷（檔頭讀尺寸＋大小／長邊門檻），見 dims.js
+const { imageSizeFromBytes, exceedsImageBudget } = require('./dims.js');
 
 /* CodeMirror 6（Live Preview 用）。防禦性載入：失敗時編輯模式不渲染卡片，
    但 Reading Mode 與 Canvas 完全不受影響 */
@@ -68,8 +70,12 @@ function entryTtl(entry) {
      → 回傳 0 讓它立刻過期重抓，使用者不必等七天或手動清快取。
      ⚠️ 這裡**不能**加上「沒有描述」的條件：站台的錯誤／通用頁往往帶著站台的
         預設描述（YouTube 回的是「在 YouTube 上盡情享受自己喜愛的影片…」），
-        要求沒描述就永遠擋不到這種。標題是空殼又沒有圖，就已經沒有價值了。 */
-  if (!m.image && !hasLocalImage(m) && isEmptyTitle(m.title, m.hostname)) return 0;
+        要求沒描述就永遠擋不到這種。標題是空殼又沒有圖，就已經沒有價值了。
+     ⚠️ 只針對「沒標成失敗」的舊資料（2026-11-24 加 !m.poor）。
+        新抓回來、已經判定失敗（poor）的空殼結果也符合上面三個條件，
+        以前一樣回 0 → 繞過 failTtl 的退避，每次開筆記都重抓一次。
+        標成 poor 的交給下面的退避處理。 */
+  if (!m.poor && !m.image && !hasLocalImage(m) && isEmptyTitle(m.title, m.hostname)) return 0;
   return m.poor ? failTtl(entry.fail) : META_TTL;
 }
 /* 快取項目上限（2026-09-30 從 500 調到 3000）。
@@ -82,6 +88,11 @@ const MAX_CACHE_ENTRIES = 3000;
 const REFRESH_RETRY = 24 * 60 * 60 * 1000;
 const MAX_IMAGE_BYTES = 300 * 1024;
 const DOWNSCALE_WIDTH = 640;
+/* 長邊上限（2026-11-24）。以前只限寬 640、不限高：窄長圖（600×5000 的長截圖）寬度本來就
+   不到 640，縮圖判斷又只看檔案大小，於是原檔落地；就算縮了，1080×4000 也還有 640×2370。
+   數值比照 og-cache 的 OG_MAX_EDGE（gallery.js，＝thumbs.js 的 THUMB_MAX × 2 ＝ 1280），
+   兩邊的「要不要縮」用的是 dims.js 同一支 exceedsImageBudget。 */
+const DOWNSCALE_MAX_EDGE = 1280;
 
 /* ============ 圖片倉庫（v1.5：圖片不再塞 data.json） ============
    舊版把 base64 圖直接存進 data.json → 27MB，而且每次 save() 都要重寫整份，
@@ -95,7 +106,8 @@ function dataUriToBytes(dataUri) {
   const m = /^data:([^;,]+)(;base64)?,(.*)$/s.exec(dataUri || '');
   if (!m) return null;
   const mime = m[1] || 'image/jpeg';
-  const ext = (mime.split('/')[1] || 'jpg').replace('jpeg', 'jpg').replace('svg+xml', 'svg');
+  // 2026-11-24：改走 extOfMime 的白名單（舊版 base64 的 mime 一樣是當初遠端回應給的）
+  const ext = extOfMime(mime);
   try {
     const bin = atob(m[3]);
     const buf = new Uint8Array(bin.length);
@@ -104,24 +116,45 @@ function dataUriToBytes(dataUri) {
   } catch (e) { return null; }
 }
 
-/** 網址 → 穩定檔名（同一個連結永遠對到同一個檔，換圖會直接覆蓋） */
+/** 網址 → 穩定檔名（同一個連結永遠對到同一個檔，換圖會直接覆蓋）
+ *  2026-11-24 從 32 位元換成 64 位元（cyrb53 風格雙 32-bit，與 thumbs.js 的 hash64 同一套算法；
+ *  那支沒有匯出，所以在這裡另寫一份）。
+ *  ⚠️ 舊版是單一 32-bit（h*31），3000 筆快取的規模下生日碰撞約千分之一量級 ——
+ *     撞到就是兩條不同連結共用同一個圖檔，互相覆蓋、卡片顯示別人的圖。
+ *  換算法不會讓既有快取失效：索引（meta.img）存的是實際檔名，讀取時從不重算，
+ *  只有之後新下載的圖採用新命名。舊命名是「<32-bit>_<長度>」，新命名沒有底線，兩者不會撞名。 */
 function urlHash(url) {
-  let h = 0;
   const s = String(url);
-  for (let i = 0; i < s.length; i++) { h = (h * 31 + s.charCodeAt(i)) | 0; }
-  return (h >>> 0).toString(36) + '_' + s.length.toString(36);
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 2654435761);
+    h2 = Math.imul(h2 ^ c, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (h2 >>> 0).toString(36) + (h1 >>> 0).toString(36);
 }
 
-/** mime → 副檔名（沿用舊的正規化規則，檔名才不會因為版本而變） */
+/* 快取圖檔允許的副檔名（2026-11-24）。
+   以前副檔名直接取 Content-Type 斜線後那段、完全沒過濾 —— 等於由遠端伺服器決定檔名的一部分。
+   回 `image/..\..\x` 這種值時，在 Windows 上 `\` 是路徑分隔，可能寫到快取資料夾外面。
+   改成白名單，其他一律 jpg（瀏覽器顯示圖片看的是內容不是副檔名，存錯副檔名也照樣顯示）。 */
+const IMG_EXTS = new Set(['jpg', 'png', 'gif', 'webp', 'avif', 'svg']);
+
+/** mime → 副檔名（沿用舊的正規化規則：jpeg→jpg、svg+xml→svg，檔名才不會因為版本而變） */
 function extOfMime(mime) {
-  return ((mime || 'image/jpeg').split('/')[1] || 'jpg').replace('jpeg', 'jpg').replace('svg+xml', 'svg');
+  const sub = String(mime || 'image/jpeg').split('/')[1] || 'jpg';
+  const ext = sub.split(';')[0].trim().toLowerCase().replace('jpeg', 'jpg').replace('svg+xml', 'svg');
+  return IMG_EXTS.has(ext) ? ext : 'jpg';
 }
 
 /** 把位元組寫成檔案，回傳檔名（失敗回空字串） */
 async function writeImageBytes(pageUrl, bytes, ext) {
   const a = state.adapter;
   if (!a || !state.imgDir || !bytes) return '';
-  const fname = urlHash(pageUrl) + '.' + (ext || 'jpg');
+  // 呼叫端給的 ext 也再過一次白名單：檔名是寫檔路徑的一部分，只在這一個出口把關最保險
+  const fname = urlHash(pageUrl) + '.' + (IMG_EXTS.has(ext) ? ext : 'jpg');
   try {
     if (!(await a.exists(state.imgDir))) await a.mkdir(state.imgDir);
     await a.writeBinary(state.imgDir + '/' + fname, bytes);
@@ -196,6 +229,10 @@ function setSvgEl(el, svg) {
 const state = {
   cache: {},
   save: () => {},
+  /* 這個工作階段在本機刪掉的 key（淘汰／清快取）。存檔前會把磁碟上的版本併進來
+     （見 mergeDiskCache），沒有這份清單的話剛淘汰的項目會被磁碟上的舊版救回來，
+     而它的圖檔已經刪了。寫檔成功後清空。（2026-11-24） */
+  removed: new Set(),
 };
 
 /* ============ 工具函式 ============ */
@@ -241,6 +278,46 @@ function canonicalMetaUrl(url) {
 
 function needsImageProxy(imageUrl) {
   return /cdninstagram|fbcdn|twimg|pbs\.twimg/i.test(imageUrl);
+}
+
+/* 只有 http(s) 才當成可開啟的網頁連結（2026-11-24）。
+   閱讀模式（isSoloParagraph）與即時預覽（URL_LINE）本來就限定 http(s)，
+   只有 Canvas 是節點寫什麼就 window.open 什麼（javascript:、file:、自訂協定都會照開）。
+   三條路統一走這支。 */
+function isHttpUrl(url) {
+  return /^https?:\/\//i.test(String(url || ''));
+}
+
+/* og:image 能不能拿來顯示／下載（2026-11-24）。
+   og:image 是對方網頁寫的，以前不檢查協定也不檢查位址：寫 file:///… 或 http://192.168.1.1/…
+   就會讓外掛替對方去讀本機檔、打區網裡的設備（路由器、NAS 的管理頁）。
+   只收 http(s)，並排除 localhost 與私有／保留網段。
+   限制：只看網址字面上的主機；公開網域名稱解析到私有 IP（DNS rebinding）這裡擋不到。 */
+function isSafeImageUrl(raw) {
+  if (!raw) return false;
+  let u;
+  try { u = new URL(raw); } catch (e) { return false; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  // WHATWG URL 會把 2130706433、0x7f.1 這類寫法正規化成 127.0.0.1，所以比字面就夠
+  const h = u.hostname.toLowerCase().replace(/\.$/, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost')) return false;
+  const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(h);
+  if (v4) {
+    const a = +v4[1], b = +v4[2];
+    if (a === 10 || a === 127 || a === 0) return false;           // 私有、loopback、0.0.0.0/8
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 169 && b === 254) return false;                       // link-local（雲端主機的 metadata 位址也在這段）
+    return true;
+  }
+  if (h.startsWith('[')) {
+    const v6 = h.slice(1, -1);
+    if (v6 === '::1' || v6 === '::') return false;                  // loopback、未指定
+    if (/^f[cd][0-9a-f]{0,2}:/.test(v6)) return false;              // fc00::/7 唯一本地位址
+    if (/^fe[89ab][0-9a-f]?:/.test(v6)) return false;               // fe80::/10 link-local
+    if (/^::ffff:/.test(v6)) return false;                          // IPv4 對映位址：一律不收，免得繞過上面的 IPv4 檢查
+  }
+  return true;
 }
 
 /** 快取 key 的唯一真理：只有 Meta 系網址才正規化（其餘保留 query，例如 YouTube 的 ?v=） */
@@ -308,7 +385,9 @@ function decodeHtml(res) {
   let charset = '';
   const ct = (res.headers?.['content-type'] || res.headers?.['Content-Type'] || '').toLowerCase();
   let m = ct.match(/charset=([^;]+)/);
-  if (m) charset = m[1].trim();
+  /* 去掉引號（2026-11-24）：`charset="Shift_JIS"` 是合法寫法，以前連引號一起取出來，
+     TextDecoder 不認得 `"shift_jis"` 就默默退回 UTF-8，日文老站照樣亂碼。 */
+  if (m) charset = m[1].trim().replace(/^["']+|["']+$/g, '').trim();
 
   // 2. header 沒有就用 UTF-8 先粗解前 2KB，從 <meta> 找 charset 宣告
   if (!charset) {
@@ -440,11 +519,62 @@ function parseMetadataFrom(html, url) {
 
 /* ============ 抓取：一般網站（UA 重試） ============ */
 
-async function fetchGenericMeta(url) {
+/* 連到檔案而不是網頁的網址（2026-11-24）。
+   以前照樣整份下載下來當 HTML 解析：PDF 沒有 <title>，標題永遠等於網域，
+   於是三個 UA 各下載一次（一份 50MB 的 PDF 就是 150MB），每次還在主執行緒跑 DOMParser。
+   副檔名一看就不是網頁的，先不下載內容（卡片顯示網域，跟以前抓完的結果一樣）。
+   只看路徑，query 不算（?file=a.pdf 那種多半還是網頁）。
+   ⚠️ 不能只憑副檔名就放棄：維基百科的 /wiki/File:X.jpg、GitHub 的 /blob/…/a.pdf、
+      Dropbox 的 /s/…/a.pdf?dl=0 路徑都是檔名，回的卻是有標題有 og:image 的網頁。
+      所以這類網址先發一個 HEAD（不下載內容）問 Content-Type，確定是網頁才照常抓。 */
+const BINARY_EXT_RE = /\.(pdf|zip|rar|7z|gz|tgz|tar|bz2|xz|dmg|pkg|exe|msi|apk|ipa|iso|mp4|m4v|mov|avi|mkv|webm|wmv|flv|mp3|m4a|wav|flac|aac|ogg|opus|docx?|xlsx?|pptx?|key|numbers|pages|psd|ai|eps|heic|tiff?|jpe?g|png|gif|webp|avif|bmp|svg|ico)$/i;
+function looksLikeFileUrl(url) {
+  try { return BINARY_EXT_RE.test(new URL(url).pathname); } catch (e) { return false; }
+}
+/* 回應超過這個大小就不解析（2026-11-24）。正常網頁的 HTML 很少超過 2MB；
+   超過的多半是伺服器沒給 Content-Type、實際上是檔案的回應。 */
+const HTML_MAX_BYTES = 5 * 1024 * 1024;
+/* 回應是不是網頁。沒有 Content-Type 的照舊當 HTML 試（有些站真的不給），
+   有給、但不是 text/html／application/xhtml+xml 的就不是網頁。 */
+function contentTypeOf(res) {
+  return String(res?.headers?.['content-type'] || res?.headers?.['Content-Type'] || '').toLowerCase().trim();
+}
+function isHtmlResponse(res) {
+  const ct = contentTypeOf(res);
+  if (!ct) return true;
+  return ct.includes('text/html') || ct.includes('application/xhtml+xml');
+}
+/* 檔名型網址：HEAD 問到明確的 HTML 才算網頁。HEAD 失敗、被拒、沒給 Content-Type
+   都當成檔案 —— 寧可這張卡只顯示網域，也不要賭一把整份下載。 */
+async function headSaysHtml(url) {
+  try {
+    const res = await requestUrl({
+      url,
+      method: 'HEAD',
+      headers: { 'User-Agent': DESKTOP_UA, 'Accept': 'text/html,application/xhtml+xml', 'Accept-Language': ACCEPT_LANG },
+      throw: false,
+    });
+    return !!res && res.status < 400 && !!contentTypeOf(res) && isHtmlResponse(res);
+  } catch (e) { return false; }
+}
+function responseBytes(res) {
+  try { return res.arrayBuffer ? res.arrayBuffer.byteLength : 0; } catch (e) { return 0; }
+}
+
+/* job：選填的取消旗標 { cancelled }（2026-11-24）。
+   fetchMetaUncached 的 12 秒逾時只是「不再等」，requestUrl 沒辦法真的中止 ——
+   以前逾時後這個迴圈還會在背景把剩下幾輪 UA 跑完、照樣下載、照樣 DOMParser 解析，
+   名額卻已經讓給下一位了。每輪開始前與解析前都看一下旗標，逾時就收手。 */
+async function fetchGenericMeta(url, job) {
   const hostname = hostOf(url);
   let best = null;
 
+  if (looksLikeFileUrl(url) && !(await headSaysHtml(url))) {
+    return { title: hostname, description: '', image: '', hostname };
+  }
+
   for (const ua of [DESKTOP_UA, BOT_UA, PREVIEW_BOT_UA]) {
+    if (job && job.cancelled) break;
     try {
       const res = await requestUrl({
         url,
@@ -455,7 +585,11 @@ async function fetchGenericMeta(url) {
         },
         throw: false,
       });
+      if (job && job.cancelled) break;
       if (!res || res.status >= 400) continue;
+      /* 不是網頁 → 直接收工，不換下一個 UA：換 UA 拿到的還是同一個檔案。
+         太大也一樣，不解析（整份字串化＋DOMParser 會把主執行緒卡住）。 */
+      if (!isHtmlResponse(res) || responseBytes(res) > HTML_MAX_BYTES) break;
       const htmlText = decodeHtml(res);
       if (!htmlText) continue;
 
@@ -485,7 +619,8 @@ async function fetchGenericMeta(url) {
 
 /* ============ 抓取：Threads 特化 ============ */
 
-async function fetchMetaPlatform(url) {
+// job：取消旗標，用法同 fetchGenericMeta（2026-11-24）
+async function fetchMetaPlatform(url, job) {
   const ig = isInstagramUrl(url);
   // showDesc：貼文內文本身就是內容本體，不受全域 SHOW_DESCRIPTION 限制
   const base = {
@@ -518,12 +653,14 @@ async function fetchMetaPlatform(url) {
   if (base.image) return base;
 
   for (const ua of [BOT_UA, DESKTOP_UA]) {
+    if (job && job.cancelled) break;
     try {
       const res = await requestUrl({
         url,
         headers: { 'User-Agent': ua, 'Accept': 'text/html,application/xhtml+xml' },
         throw: false,
       });
+      if (job && job.cancelled) break;
       if (!res || res.status >= 400) continue;
       const html = decodeHtml(res);
       if (!html) continue;
@@ -600,8 +737,35 @@ function pruneCache() {
     .forEach((k) => {
       const fname = state.cache[k]?.meta?.img;
       delete state.cache[k];
+      state.removed.add(k);                // 存檔合併時別讓磁碟上的舊版把它救回來（見 mergeDiskCache）
       if (fname) removeImageFile(fname);   // 連圖片檔一起刪，不然會變孤兒檔案
     });
+}
+
+/* 存檔前把磁碟上的快取併進記憶體（2026-11-24）。
+   linkcard-cache.json 只在啟動時讀一次，之後整份覆寫：兩台裝置都開著時，
+   一台新抓的項目會被另一台下一次存檔整個蓋掉（圖檔還在，索引沒了 → 變孤兒、下次重抓）。
+   規則刻意簡單，不做三方合併（statesync.js 那套是給使用者設定用的，快取不值得）：
+     • 磁碟有、記憶體沒有 → 收進來（別台新增的）。但本機這次淘汰／清掉的不收（removed）。
+     • 兩邊都有 → 抓取時間 ts 較新的為準；一樣新就留本機的（本機可能多了尺寸、主色、本機圖）。
+       留本機時順手把較新的「最後使用時間」帶過來，淘汰順序才會兩台一致。
+     • 記憶體有、磁碟沒有 → 留著（可能是別台淘汰掉的，但留下只是多佔一筆，不會壞事）。
+   直接改 mem 這個物件（不換掉整個 state.cache）：沒被換掉的 entry 還是原本那個參照，
+   畫面上的卡片與進行中的抓取改到的就是會被存出去的那份。
+   回傳「從磁碟收進或換掉」的筆數。 */
+function mergeDiskCache(mem, disk, removed) {
+  if (!mem || !disk || typeof disk !== 'object') return 0;
+  let n = 0;
+  for (const k of Object.keys(disk)) {
+    const d = disk[k];
+    if (!d || typeof d !== 'object' || !d.meta || typeof d.meta !== 'object') continue;
+    if (removed && removed.has(k)) continue;
+    const m = mem[k];
+    if (!m || !m.meta) { mem[k] = d; n++; continue; }
+    if ((d.ts || 0) > (m.ts || 0)) { mem[k] = d; n++; continue; }
+    if ((d.at || 0) > (m.at || 0)) m.at = d.at;
+  }
+  return n;
 }
 
 /* ============ 抓取節流：去重 + 並發上限 + 逾時 ============
@@ -681,7 +845,8 @@ async function fetchMeta(url, onRefresh) {
   if (entry && entry.meta) {
     touchEntry(entry);
     const ttl = entryTtl(entry);
-    if (Date.now() - (entry.ts || 0) < ttl || hasLocalImage(entry.meta)) {
+    // refetch：圖片下載失敗後要求提早重抓的項目（2026-11-24，見 resolveImage），視同過期
+    if ((!entry.refetch && Date.now() - (entry.ts || 0) < ttl) || hasLocalImage(entry.meta)) {
       return entry.meta;
     }
     /* 過期了，但手上有東西可以看 → 先回舊的，背景重抓（2026-09-30）。
@@ -703,17 +868,25 @@ async function fetchMeta(url, onRefresh) {
 
 async function fetchMetaUncached(url, entry) {
   let meta;
+  /* 取消旗標（2026-11-24）：withTimeout 逾時只是不再等，底下的迴圈看到旗標才會收手。
+     放在 finally 一律設成 true —— 正常完成時迴圈早就結束了，設了也沒影響。 */
+  const job = { cancelled: false };
   await metaSlots.acquire();
   try {
     meta = isMetaUrl(url)
-      ? await withTimeout(fetchMetaPlatform(url))
-      : await withTimeout(fetchGenericMeta(url));
+      ? await withTimeout(fetchMetaPlatform(url, job))
+      : await withTimeout(fetchGenericMeta(url, job));
   } catch (e) {
     const hostname = hostOf(url);
     meta = { title: hostname, description: '', image: '', hostname };
   } finally {
+    job.cancelled = true;
     metaSlots.release();
   }
+
+  /* og:image 只收 http(s)、非本機／私有網段（2026-11-24，理由見 isSafeImageUrl）。
+     在這裡統一擋：一般網站、IG oEmbed、ld+json 幾條來源都會走到。 */
+  if (meta.image && !isSafeImageUrl(meta.image)) meta.image = '';
 
   if (hasLocalImage(entry?.meta) && !hasLocalImage(meta)) {
     if (entry.meta.img) meta.img = entry.meta.img;
@@ -724,6 +897,10 @@ async function fetchMetaUncached(url, entry) {
        少了這段，每次重抓都會掉進 renderCard 的慢路徑（載圖量尺寸＋取主色）。 */
     if (entry.meta.dims) meta.dims = entry.meta.dims;
     if (entry.meta.tint !== undefined) meta.tint = entry.meta.tint;
+    /* 圖片下載的失敗記錄也要跟著走（2026-11-24）。圖片下載失敗時會讓 meta 立刻過期
+       （見 resolveImage），重抓回來若還是同一個網址，沒帶上失敗記錄的話新的 meta
+       又會馬上去下載、又失敗、又過期 —— 每開一次就一輪 meta＋圖片請求，退避形同虛設。 */
+    if (entry.meta.imgFail) { meta.imgFail = entry.meta.imgFail; meta.imgFailN = entry.meta.imgFailN; }
   }
 
   // 品質判定：沒抓到圖也沒抓到實質標題／描述 → 視為失敗，走短 TTL
@@ -746,7 +923,9 @@ async function fetchMetaUncached(url, entry) {
      改成保留舊內容，把時間戳調到「一天後再過期」，到時再試。 */
   if (meta.poor && entry && entry.meta && !entry.meta.poor && entryTtl(entry) > 0) {
     entry.ts = Date.now() - META_TTL + REFRESH_RETRY;
+    delete entry.refetch;       // 已經重試過了，一天後再說（不然每次開都會重抓）
     state.cache[url] = entry;   // 抓取期間可能被淘汰掉了，放回去
+    state.removed.delete(url);
     state.save();
     return entry.meta;
   }
@@ -756,6 +935,7 @@ async function fetchMetaUncached(url, entry) {
   const fail = meta.poor ? prevFail + 1 : 0;
   const wasPoor = !!(entry && entry.meta && entry.meta.poor);
   state.cache[url] = { meta, ts: Date.now(), fail };
+  state.removed.delete(url);   // 淘汰過又重新抓回來 → 不再是「本機刪掉的」
   pruneCache();
   /* 「本來就失敗、這次還是失敗」→ 內容沒有實質變化，不值得為了更新一個 ts
      就把 390KB 的快取整檔重寫。但退避級距往上跳的那一次要寫，
@@ -770,24 +950,35 @@ async function fetchMetaUncached(url, entry) {
 /* 縮圖：位元組進、位元組出，全程不經 base64。
    舊版是 bytes → base64 → dataURL → <img> → canvas → toDataURL → atob → bytes 四段轉換，
    每一段都在主執行緒配置一份完整副本（base64 還會膨脹 33%），手機開一堆連結卡就爆記憶體。
-   不需要縮（本來就夠小）時回傳 null，呼叫端直接用原始位元組。 */
-async function downscaleBytes(bytes, mime, maxWidth, quality) {
+   不需要縮（本來就夠小）時回傳 null，呼叫端直接用原始位元組。
+   maxHeight（2026-11-16 加，選填）：同時限制高度，給直式長圖用 ——
+   只限寬的話 1080×4000 縮到寬 640 還有 2370 高。不傳＝不限高。
+   （連結卡自 2026-11-24 起也傳了，見 fetchImageBytes。） */
+async function downscaleBytes(bytes, mime, maxWidth, quality, maxHeight = Infinity) {
+  return (await downscaleImage(bytes, mime, maxWidth, quality, maxHeight)).out;
+}
+
+/* 同上，但分得出「本來就夠小」與「縮不了」（2026-11-24）。
+   downscaleBytes 兩種情況都回 null（gallery.js 的 og-cache 也靠這個行為，所以不改它）；
+   連結卡要知道差別：夠小 → 存原檔沒問題；解不開 → 原檔可能很大，不能照存。
+   回傳 { out, fits }：out＝縮好的結果或 null；fits＝解得開而且不必縮。 */
+async function downscaleImage(bytes, mime, maxWidth, quality, maxHeight = Infinity) {
   try {
     const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
     try {
-      const scale = Math.min(1, maxWidth / bmp.width);
-      if (scale >= 1) return null;
+      const scale = Math.min(1, maxWidth / bmp.width, maxHeight / bmp.height);
+      if (scale >= 1) return { out: null, fits: true };
       const canvas = document.createElement('canvas');
-      canvas.width = Math.round(bmp.width * scale);
-      canvas.height = Math.round(bmp.height * scale);
+      canvas.width = Math.max(1, Math.round(bmp.width * scale));
+      canvas.height = Math.max(1, Math.round(bmp.height * scale));
       canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
       const out = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', quality));
-      if (!out) return null;
-      return { bytes: await out.arrayBuffer(), mime: 'image/jpeg', ext: 'jpg' };
+      if (!out) return { out: null, fits: false };
+      return { out: { bytes: await out.arrayBuffer(), mime: 'image/jpeg', ext: 'jpg' }, fits: false };
     } finally {
       bmp.close();   // ⚠️ 一定要 close，不然解出來的點陣圖會留在記憶體等 GC
     }
-  } catch (e) { return null; }
+  } catch (e) { return { out: null, fits: false }; }
 }
 
 /** 下載圖片 → { bytes, mime, ext }；失敗回 null */
@@ -811,11 +1002,19 @@ async function fetchImageBytes(imageUrl, pageUrl) {
     const mime = (res.headers?.['content-type'] || res.headers?.['Content-Type'] || 'image/jpeg').split(';')[0];
     if (!mime.startsWith('image/')) return null;
 
-    if (res.arrayBuffer.byteLength > MAX_IMAGE_BYTES) {
-      const small = await downscaleBytes(res.arrayBuffer, mime, DOWNSCALE_WIDTH, 0.8);
-      if (small) return small;
+    /* 要不要縮（2026-11-24 比照 og-cache）：超過 300KB，或檔頭讀到的長邊超過 1280 就縮，
+       寬 ≤ 640、高 ≤ 1280。以前只看大小、只限寬，窄長圖會以原檔大小落地。
+       縮不了（解碼失敗）又超過大小上限 → 不存，當成這次下載失敗（走 imgFail 退避）；
+       以前是把原始位元組照存，幾 MB 的檔就這樣進了 iCloud。
+       解得開、只是本來就夠小（例如 600px 寬、350KB 的 PNG）→ 照舊存原檔。 */
+    const bytes = res.arrayBuffer;
+    const len = bytes.byteLength;
+    if (exceedsImageBudget(len, imageSizeFromBytes(bytes), MAX_IMAGE_BYTES, DOWNSCALE_MAX_EDGE)) {
+      const r = await downscaleImage(bytes, mime, DOWNSCALE_WIDTH, 0.8, DOWNSCALE_MAX_EDGE);
+      if (r.out) return r.out;
+      if (!r.fits && len > MAX_IMAGE_BYTES) return null;
     }
-    return { bytes: res.arrayBuffer, mime, ext: extOfMime(mime) };
+    return { bytes, mime, ext: extOfMime(mime) };
   } catch (e) {
     console.warn('[LCP] image fetch failed:', e.message);
     return null;
@@ -914,6 +1113,23 @@ function isDarkTint(tint) {
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 150;
 }
 
+/* 本機圖檔不見了怎麼辦（2026-11-24）。
+   索引說「有本機圖」（meta.img）時，以前直接把路徑塞進 background-image，既不檢查也沒有失敗處理；
+   檔案不在（另一台淘汰時刪掉、iCloud 還沒下載下來、手動清過資料夾）卡片就永遠是空白的圖區，
+   而且有本機圖的項目永不過期，也就永遠不會自己好。
+   現在載入失敗就把本機圖欄位清掉，改走重新下載（resolveImage 的一般路徑）。
+   localOk：這個工作階段已經確認載得到的檔名，同一張圖不必每次重畫都再驗一次。 */
+const localOk = new Set();
+function dropLocalImage(meta) {
+  if (meta.img) localOk.delete(meta.img);
+  delete meta.img;
+  delete meta.imageData;
+  delete meta.dims;       // 尺寸是量本機那個檔的，下載回來會重量
+  delete meta.imgFail;    // 讓它馬上可以重新下載，不受之前的失敗記錄擋
+  delete meta.imgFailN;
+  state.save();
+}
+
 /** 取得可顯示的圖片來源：本地快取 → 防盜連 CDN 直接下載 → 直連探測 → 失敗下載補救
  *  尺寸量測結果存進快取（meta.dims），Canvas 重掛載卡片時不必重新解碼圖片 */
 async function resolveImage(pageUrl, meta) {
@@ -921,8 +1137,10 @@ async function resolveImage(pageUrl, meta) {
      meta.image 指向過期的 IG/FB CDN 簽章網址時（快取裡的 IG 貼文正是此類），
      下載會 403；以前完全不記錄，於是 7 天 meta TTL 內每次開檔都把整批重發一輪。
      欄位名 imgFail 刻意避開既有的 img / imageData / dims / tint / poor
-     （meta 會整份序列化進 linkcard-cache.json）。 */
-  if (meta.imgFail && Date.now() - meta.imgFail < failTtl(1) && !hasLocalImage(meta)) {
+     （meta 會整份序列化進 linkcard-cache.json）。
+     2026-11-24：退避改成遞增（imgFailN＝連續失敗次數，級距與 meta 的 failTtl 相同：
+     15 分鐘 → 1 小時 → 1 天）。以前固定 15 分鐘，死圖每 15 分鐘就重下載一次。 */
+  if (meta.imgFail && Date.now() - meta.imgFail < failTtl(meta.imgFailN || 1) && !hasLocalImage(meta)) {
     return { src: '', dims: null };
   }
   // 已有本地圖（新版＝檔案；舊版＝base64，順手遷移成檔案）
@@ -932,13 +1150,19 @@ async function resolveImage(pageUrl, meta) {
       if (fname) { meta.img = fname; delete meta.imageData; }
     }
     const src = localImageSrc(meta);
-    if (!meta.dims) {
-      meta.dims = await loadImageDims(src);
+    if (meta.dims) return { src, dims: meta.dims };
+    const d = await loadImageDims(src);
+    if (d) {
+      if (meta.img) localOk.add(meta.img);
+      meta.dims = d;
       state.save();
+      return { src, dims: d };
     }
-    return { src, dims: meta.dims };
+    // 載入失敗＝本機檔不在或壞了 → 清掉，往下走重新下載（2026-11-24，見 dropLocalImage）
+    dropLocalImage(meta);
   }
-  if (!meta.image) return { src: '', dims: null };
+  // 只收 http(s)、非本機／私有網段（舊快取裡可能還有，見 isSafeImageUrl）
+  if (!isSafeImageUrl(meta.image)) return { src: '', dims: null };
 
   /* 下載回來 → 存成檔案 → 用檔案的 app:// 網址顯示。
      ⚠️ 兩個保護沿用既有機制、不另起爐灶：
@@ -958,12 +1182,26 @@ async function resolveImage(pageUrl, meta) {
         imgSlots.release();
       }
       if (!got) {
-        // 記下失敗時間，短期內不再重發（成功時會 delete）
+        // 記下失敗時間與連續次數，短期內不再重發（成功時會 delete）
         meta.imgFail = Date.now();
+        meta.imgFailN = (meta.imgFailN || 0) + 1;
+        /* Meta 系／CDN 的圖：讓 meta 立刻過期（2026-11-24）。
+           IG／FB 的圖片網址帶簽章、幾天就過期，過期後一律 403；但 meta 本身還在 7 天有效期內，
+           以前就是拿同一個死網址每 15 分鐘重試一次，直到 meta 自然過期才會抓到新網址。
+           改成標記 refetch：下次用到這筆時先顯示舊的、背景重抓 meta（見 fetchMeta），
+           拿到新網址就會重畫並重新下載；重抓回來網址沒變的話，imgFail 會跟著帶過去，退避照算。
+           ⚠️ 不改 ts：存檔合併以 ts 判斷新舊（見 mergeDiskCache），把 ts 調小會讓磁碟上的舊版贏回來。 */
+        if (needsImageProxy(meta.image) || isMetaUrl(pageUrl)) {
+          const entry = state.cache[cacheKeyOf(pageUrl)];
+          if (entry && entry.meta && entry.meta.image === meta.image && !hasLocalImage(entry.meta)) {
+            entry.refetch = true;
+          }
+        }
         state.save();
         return null;
       }
       delete meta.imgFail;
+      delete meta.imgFailN;
       const fname = await persistImageBytes(pageUrl, got.bytes, got.ext);
       if (fname) meta.img = fname;
       /* 寫檔失敗（罕見）→ 這一次仍用 data URI 顯示，不寫進快取。
@@ -1000,16 +1238,44 @@ async function resolveImage(pageUrl, meta) {
 function buildOpenButton(url) {
   const btn = document.createElement('div');
   btn.className = 'lcp-open-btn';
-  btn.setAttribute('aria-label', 'Open link');
+  btn.setAttribute('aria-label', t('Open link'));
   setSvgEl(btn, EXTLINK_SVG);
   const open = (e) => {
     e.preventDefault();
     e.stopPropagation();
-    window.open(url, '_blank');
+    if (isHttpUrl(url)) window.open(url, '_blank');   // 只開 http(s)（2026-11-24，見 isHttpUrl）
   };
   btn.addEventListener('mousedown', open);
-  btn.addEventListener('touchend', open);
+  onTouchTap(btn, open);
   return btn;
+}
+
+/* 觸控「點一下」才觸發（2026-11-24）。
+   開啟鈕與編輯鈕以前直接掛 touchend：手指從按鈕上開始捲動筆記，放開時也算一次點擊 ——
+   捲一捲就跳出瀏覽器、或游標被拉去選取網址。手機上這兩顆鈕是常駐的，捲過去很容易碰到。
+   記下 touchstart 的位置，放開時位移超過 TAP_SLOP 就不算點擊。
+   不算點擊時不呼叫 preventDefault，捲動與系統手勢照常。 */
+const TAP_SLOP = 10;   // px
+function onTouchTap(el, fn) {
+  let sx = 0, sy = 0, armed = false;
+  const moved = (p) => Math.hypot(p.clientX - sx, p.clientY - sy) > TAP_SLOP;
+  el.addEventListener('touchstart', (e) => {
+    const p = e.touches && e.touches[0];
+    if (!p || e.touches.length > 1) { armed = false; return; }   // 兩指（縮放）不算
+    sx = p.clientX; sy = p.clientY; armed = true;
+  }, { passive: true });
+  el.addEventListener('touchmove', (e) => {
+    const p = e.touches && e.touches[0];
+    if (armed && p && moved(p)) armed = false;
+  }, { passive: true });
+  el.addEventListener('touchcancel', () => { armed = false; }, { passive: true });
+  el.addEventListener('touchend', (e) => {
+    if (!armed) return;
+    armed = false;
+    const p = e.changedTouches && e.changedTouches[0];
+    if (p && moved(p)) return;
+    fn(e);
+  });
 }
 
 /* ============ 卡片渲染（Apple 三版型） ============ */
@@ -1188,17 +1454,21 @@ async function renderCard(wrap, url, meta, opts = {}) {
      其餘情況（需代理但還沒下載成 base64、缺尺寸等）一律走 resolveImage，
      避免把被 CDN 擋的網址當 src 而破圖／空卡。 */
   let src, dims, tint;
+  // og:image 不合格（非 http(s)、本機／私有網段）就當作沒有圖（2026-11-24，見 isSafeImageUrl）
+  const remoteImg = isSafeImageUrl(meta.image) ? meta.image : '';
   const hasLocalImg = hasLocalImage(meta) && !!meta.dims;
-  const noImg = !meta.image && !hasLocalImage(meta);
-  const safeDirectImg = !!meta.image && !!meta.dims &&
-    !needsImageProxy(meta.image) && !isMetaUrl(url);
+  const noImg = !remoteImg && !hasLocalImage(meta);
+  const safeDirectImg = !!remoteImg && !!meta.dims &&
+    !needsImageProxy(remoteImg) && !isMetaUrl(url);
+  let checkLocal = '';   // 快速路徑用了本機檔、而且這個工作階段還沒確認過載得到 → 畫完再驗
 
   if (hasLocalImg) {
     src = localImageSrc(meta); dims = meta.dims; tint = meta.tint || null;
+    if (meta.img && !localOk.has(meta.img)) checkLocal = meta.img;
   } else if (noImg) {
     src = ''; dims = null; tint = null;
   } else if (safeDirectImg) {
-    src = meta.image; dims = meta.dims; tint = meta.tint || null;
+    src = remoteImg; dims = meta.dims; tint = meta.tint || null;
   } else {
     // 慢但可靠：處理防盜連代理、補尺寸、補主色
     showEarlyTitle(wrap, meta);
@@ -1376,6 +1646,20 @@ async function renderCard(wrap, url, meta, opts = {}) {
     wrap.style.removeProperty('--lcp-tint');   // 重畫時別留著上一輪的主色
   }
 
+  /* 本機圖檔驗證（2026-11-24，理由見 dropLocalImage）。
+     先照常畫（絕大多數檔案都在，不該為了驗證讓卡片晚出現），背景載一次同一個網址：
+     載不到就清掉本機圖欄位、重畫 —— 重畫會走 resolveImage 的慢路徑重新下載。
+     重畫時已經沒有 meta.img，所以不會繞回這裡形成迴圈。 */
+  if (checkLocal) {
+    const myToken = token;
+    loadImageDims(src).then((d) => {
+      if (d) { localOk.add(checkLocal); return; }
+      // 同一條連結的另一張卡可能已經清過（甚至已經重新下載好了）→ 不重複清，但自己照樣要重畫
+      if (meta.img === checkLocal) dropLocalImage(meta);
+      if (wrap.isConnected && wrap._lcpRender === myToken) renderCard(wrap, url, meta, opts).catch(() => {});
+    });
+  }
+
   // 行動端 Canvas：觸控雙點不可靠，補一顆常駐開啟按鈕（內容每次重畫都清空 → 每次都要補）
   if (opts.canvas && Platform.isMobile) wrap.appendChild(buildOpenButton(url));
 
@@ -1387,7 +1671,8 @@ async function renderCard(wrap, url, meta, opts = {}) {
   // 右鍵：淨化連結（Canvas 例外——節點網址存在 .canvas 的 JSON 裡，改寫方式不同）
   if (!opts.canvas) attachCleanMenu(wrap, url, opts);
 
-  const handler = () => window.open(url, '_blank');
+  // 只開 http(s)（2026-11-24）：Canvas 節點的網址是什麼就開什麼，見 isHttpUrl
+  const handler = () => { if (isHttpUrl(url)) window.open(url, '_blank'); };
   if (opts.canvas) {
     wrap.addEventListener('dblclick', (e) => {
       e.preventDefault();
@@ -1465,7 +1750,7 @@ function buildLivePreviewExtension() {
       };
       const editBtn = document.createElement('div');
       editBtn.className = 'lcp-open-btn';
-      editBtn.setAttribute('aria-label', 'Edit URL');
+      editBtn.setAttribute('aria-label', t('Edit URL'));
       setSvgEl(editBtn, PENCIL_SVG);
       const onEdit = (e) => {
         e.preventDefault();
@@ -1473,7 +1758,7 @@ function buildLivePreviewExtension() {
         selectLine();
       };
       editBtn.addEventListener('mousedown', onEdit);
-      editBtn.addEventListener('touchend', onEdit);
+      onTouchTap(editBtn, onEdit);   // 捲動經過不算點擊（2026-11-24，見 onTouchTap）
       inner.appendChild(editBtn);
 
       // 單擊＝開啟連結（卡片的主動作）
@@ -1669,6 +1954,34 @@ function buildLivePreviewExtension() {
   return [field, dragWatch];
 }
 
+/* 在文件裡找「貼上的那段網址」在哪一行（2026-11-24，貼上插入貼文內文用）。
+   needles：可能出現在文件裡的寫法（原文、淨化後、展開後）。同一條網址出現好幾次時，
+   取最靠近 nearLine 的那一處。網址後面緊接著還是網址字元的不算（避免 …/post/abc 命中 …/post/abcd）。
+   找不到回 -1。 */
+const URL_CONT_CHAR = /[A-Za-z0-9\-_~\/?#@$&*+=%]/;
+function findPastedLine(editor, needles, nearLine) {
+  const list = Array.from(new Set((needles || []).filter((x) => x && x.length >= 8)));
+  if (!list.length) return -1;
+  let best = -1, bestDist = Infinity;
+  const n = editor.lineCount();
+  for (let i = 0; i < n; i++) {
+    const s = editor.getLine(i);
+    let hit = false;
+    for (const x of list) {
+      let from = 0, idx;
+      while ((idx = s.indexOf(x, from)) >= 0) {
+        if (!URL_CONT_CHAR.test(s.charAt(idx + x.length))) { hit = true; break; }
+        from = idx + 1;
+      }
+      if (hit) break;
+    }
+    if (!hit) continue;
+    const d = Math.abs(i - nearLine);
+    if (d < bestDist) { bestDist = d; best = i; }
+  }
+  return best;
+}
+
 /* ============ Plugin 主體 ============ */
 
 class LinkCardModule {
@@ -1682,20 +1995,66 @@ class LinkCardModule {
      而 Gallery 的 saveState() 是高頻寫入（釘選/上色/拖滑桿），兩者混在一起會很傷 iCloud。 */
   cachePath() { return this.manifest.dir + '/linkcard-cache.json'; }
 
-  async loadCache() {
+  /* 讀快取檔 → { ok, cache }。
+     ok=false 代表「檔案在，但讀不出來或解析失敗」（iCloud 同步到一半、檔案損毀）；
+     檔案不存在不算失敗（第一次用、或剛清過）。 */
+  async readCacheFile() {
+    const a = this.app.vault.adapter;
+    const p = this.cachePath();
     try {
-      const a = this.app.vault.adapter;
-      const p = this.cachePath();
-      if (await a.exists(p)) return JSON.parse(await a.read(p)) || {};
-    } catch (e) {}
-    return {};
+      if (!(await a.exists(p))) return { ok: true, cache: null };
+      const raw = JSON.parse(await a.read(p));
+      if (!raw || typeof raw !== 'object') return { ok: false, cache: null };
+      const c = raw.cache;
+      if (c !== undefined && (!c || typeof c !== 'object' || Array.isArray(c))) return { ok: false, cache: null };
+      return { ok: true, cache: c || null };
+    } catch (e) {
+      return { ok: false, cache: null };
+    }
   }
 
-  async saveCache() {
+  async loadCache() {
+    const r = await this.readCacheFile();
+    /* 讀檔失敗旗標（2026-11-24）。以前讀不出來就默默當成空快取，
+       之後第一次存檔就用這份幾乎是空的索引把正本整個蓋掉（3000 筆、2MB 的記錄一次歸零，
+       圖檔全變孤兒）。失敗時記下來，saveCache 會先重讀一次正本：讀得到才合併寫回，讀不到就不寫。 */
+    this._loadFailed = !r.ok;
+    if (!r.ok) console.warn('[LCP] linkcard-cache.json unreadable; not overwriting it until it can be read');
+    return { cache: r.cache || {} };
+  }
+
+  /* 存檔（2026-11-24 改成「先讀磁碟、合併、再寫」）。
+     opts.replace：不合併，直接用記憶體的內容覆寫（只有「清除快取」指令用 —— 那是使用者明確要歸零）。
+     同一時間只跑一個：讀－合併－寫中間有 await，兩個交錯的話後寫的會蓋掉先合併進來的東西。 */
+  saveCache(opts) {
+    const run = () => this._saveCacheNow(opts);
+    this._saveChain = (this._saveChain || Promise.resolve()).then(run, run);
+    return this._saveChain;
+  }
+
+  async _saveCacheNow(opts) {
+    const replace = !!(opts && opts.replace);
+    if (!replace) {
+      const r = await this.readCacheFile();
+      if (!r.ok) {
+        /* 正本讀不出來：
+           • 啟動時就讀不出來（_loadFailed）→ 記憶體裡只有這次新抓的幾筆，寫回去等於清空正本 → 不寫，
+             留著 dirty，等下一次存檔再試（iCloud 同步完就讀得到了）。
+           • 啟動時讀得到、現在讀不到 → 記憶體是完整的一份，照寫（正本可能正在被同步改寫，
+             這次合併不到別台的新項目，但不會掉資料）。 */
+        if (this._loadFailed) { this._dirty = true; return; }
+      } else {
+        this._loadFailed = false;   // 讀得到了 → 解除禁寫，合併後正常寫回
+        mergeDiskCache(state.cache, r.cache, state.removed);
+      }
+    }
     try {
       this._dirty = false;
       await this.app.vault.adapter.write(this.cachePath(), JSON.stringify({ cache: state.cache }));
-    } catch (e) {}
+      state.removed.clear();   // 磁碟上已經沒有這些 key 了
+    } catch (e) {
+      this._dirty = true;
+    }
   }
 
   // 還有沒寫出去的變更就立刻寫一次（卸載時用，避免掉資料）
@@ -1757,14 +2116,19 @@ class LinkCardModule {
 
     this.plugin.addCommand({
       id: 'lcp-clear-cache',
-      name: 'Clear link card cache',
+      name: t('Clear link card cache'),
       callback: async () => {
         // 連圖片檔一起清掉，不然 images/ 會留一堆孤兒
         const files = Object.values(state.cache).map((v) => v?.meta?.img).filter(Boolean);
         state.cache = {};
-        await this.saveCache();
+        state.removed.clear();
+        localOk.clear();
+        /* replace：不合併磁碟上的版本（否則剛清掉的又會被併回來）；
+           使用者明確要歸零，所以也不受「讀檔失敗禁寫」限制。 */
+        this._loadFailed = false;
+        await this.saveCache({ replace: true });
         for (const f of files) await removeImageFile(f);
-        new Notice('Link Card Preview: cache cleared.');
+        new Notice(t('Link Card Preview: cache cleared.'));
       },
     });
 
@@ -1835,8 +2199,24 @@ class LinkCardModule {
       if (!activeView.containerEl.contains(evt.target)) return;
 
       const editor = activeView.editor;
+      /* 記下「貼在哪個檔案、哪一行」（2026-11-24）。
+         以前抓完貼文（要好幾秒）才去讀「當下的游標」插入：這段時間使用者繼續打字、
+         點到別處、甚至切到別篇筆記，內文就插到別的位置或別篇筆記裡。
+         現在：路徑在貼上時記下，插入前確認這個編輯器顯示的還是同一個檔案；
+         位置則用貼上的那段網址在文件裡重新找（使用者在前面打字、加減行都會讓行號位移，
+         直接記行號不可靠），找不到（網址被刪掉了）就放棄。 */
+      const path = activeView.file?.path;
+      if (!path) return;
+      const clOpt = this.plugin.cleanlink?.opt || { state: this.plugin.state };
+      // 文件裡實際出現的可能是淨化過的版本（cleanlink 的淨化貼上），兩種都找
+      const pasted = [text];
+      try { pasted.push(cleanText(text, clOpt).text); } catch (e) {}
       setTimeout(async () => {
         try {
+          // 100ms 後貼上已經落地：以這時候網址所在的行為準（找不到就用游標行），之後找最靠近它的那一處
+          const cur = editor.getCursor().line;
+          const at = findPastedLine(editor, pasted, cur);
+          const nearLine = at >= 0 ? at : cur;
           /* 短連結先等展開，再對「正式網址」抓 meta。
              直接拿 /share/ 網址去抓的話，同一則貼文會被 cleanlink（淨化貼上）與這裡
              各抓一次，而且快取 key 落在短連結上，等於白佔一筆——之後用正式網址開時
@@ -1846,9 +2226,20 @@ class LinkCardModule {
             : text;
           const meta = await fetchMeta(url);
           if (!meta.description) return;
-          const cursor = editor.getCursor();
-          const insertPos = { line: cursor.line, ch: editor.getLine(cursor.line).length };
-          editor.replaceRange('\n' + meta.description, insertPos);
+          // 分頁被關掉（DOM 已脫離）、同一個分頁換開了別的檔案或別種檢視，都算「不是同一個檔案了」
+          const stillThere = activeView.containerEl.isConnected
+            && (!activeView.leaf || activeView.leaf.view === activeView);
+          if (!stillThere || !activeView.file || activeView.file.path !== path) {
+            new Notice(t('Post text not inserted: the note was switched'));
+            return;
+          }
+          // 短連結在這段期間可能已被 cleanlink 換成正式網址，所以展開後的網址也一起找
+          const needles = pasted.slice();
+          needles.push(url);
+          try { needles.push(cleanUrl(url, clOpt)); } catch (e) {}
+          const line = findPastedLine(editor, needles, nearLine);
+          if (line < 0) return;   // 網址已經不在文件裡 → 使用者刪掉了，不插
+          editor.replaceRange('\n' + meta.description, { line, ch: editor.getLine(line).length });
         } catch (e) {
           console.warn('[LCP] paste insert failed:', e.message);
         }
@@ -1969,7 +2360,7 @@ class LinkCardModule {
         return found;
       });
     if (hasOpenCanvasWithYouTube) {
-      new Notice('YouTube display setting changed. Reopen the canvas to apply it.');
+      new Notice(t('YouTube display setting changed. Reopen the canvas to apply it.'));
     }
   }
 
@@ -1977,6 +2368,10 @@ class LinkCardModule {
     try {
       const data = node.getData?.();
       if (!data || data.type !== 'link' || !data.url) return;
+      /* 非 http(s) 的節點不做成卡片，交還 Obsidian 原生處理（2026-11-24）。
+         閱讀模式與即時預覽本來就只認 http(s)；Canvas 以前不分協定都卡片化，
+         雙擊／開啟鈕再 window.open 節點裡寫的任何東西。 */
+      if (!isHttpUrl(data.url)) return;
 
       const contentEl = node.contentEl
         || node.nodeEl?.querySelector('.canvas-node-content');

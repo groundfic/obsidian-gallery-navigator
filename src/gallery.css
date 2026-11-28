@@ -116,6 +116,17 @@
   color: var(--text-normal);
 }
 .is-mobile .gn-btn-on:active { background: color-mix(in srgb, var(--text-normal) 15%, transparent); color: var(--text-normal); }
+/* 手機：浮層開著時錨點鈕的表示（2026-11-24）。
+   markAnchorOpen() 兩個平台都會掛 has-active-menu，但上面的保底 .gn-btn.has-active-menu
+   只有 (0,2,0)，與 .is-mobile .gn-btn { background: transparent }（(0,2,0)、寫在後面）同分 →
+   手機上被蓋掉，浮層開著時錨點鈕沒有任何表示。
+   這裡寫到 (0,3,0)，外觀沿用手機「開啟中」的 .gn-btn-on 那組（灰底＋正常字色）；
+   按著時再比照 .gn-btn-on:active 加深一階（(0,4,0)，贏過 .is-mobile .gn-btn:active 的 (0,3,0)）。 */
+.is-mobile .gn-btn.has-active-menu {
+  background: color-mix(in srgb, var(--text-normal) 10%, transparent);
+  color: var(--text-normal);
+}
+.is-mobile .gn-btn.has-active-menu:active { background: color-mix(in srgb, var(--text-normal) 15%, transparent); color: var(--text-normal); }
 .gn-zoom { width: 90px; margin-right: 12px; accent-color: var(--interactive-accent); cursor: pointer; }
 
 /* 兩欄容器：左資料夾樹 + 可拖曳分隔桿 + 右筆記牆 */
@@ -249,13 +260,30 @@ body:not(.is-mobile) .gn-tselbar-btn:hover {
       把手也放右緣的話兩者完全重疊，箭頭是定位元素、疊在上面，觸控全被它吃掉 →
       把手按不到。排序模式下把箭頭往左讓一格，兩個都按得到：
         右緣 ← [把手 44px][箭頭 34px] ← 名稱
-      特異度：原規則 .is-mobile .gn-tslot > .gn-tcaret 是 (0,3,0)，這裡 (0,4,0)。 */
-.is-mobile .gn-tree-reorder .gn-tslot > .gn-tcaret { right: 46px; }
+      特異度：原規則 .is-mobile .gn-tslot > .gn-tcaret 是 (0,3,0)，這裡 (0,6,0)。
+   ⚠️ 只認資料夾列（2026-11-24 修，比照下方選取模式）：最愛標題列（.gn-fav-head）也在同一棵樹裡、
+      也有 .gn-tslot > .gn-tcaret，但它沒有把手 —— 以前寫成 .is-mobile .gn-tree-reorder .gn-tslot > .gn-tcaret
+      （(0,4,0)），進排序模式時最愛標題列的箭頭會無故往左跳 42px。 */
+.is-mobile .gn-tree-reorder .gn-tnode[data-gn-folder] > .gn-tslot > .gn-tcaret { right: 46px; }
 /* 可展開的列原本用 padding-right: 42px 幫箭頭留位（.is-mobile .gn-thaskids，(0,2,0)）。
    排序模式下右緣改由把手佔用 → 內距還原成一般列的 8px，把手才會每一列都貼齊右緣；
    箭頭的位置改用把手的左外距留出來（36px ≈ 箭頭 34px＋一點間隔）。 */
 .is-mobile .gn-tree-reorder .gn-tnode[data-gn-folder] { padding-right: 8px; }
 .is-mobile .gn-tree-reorder .gn-thaskids > .gn-tgrip { margin-left: 36px; }
+/* 手機選取模式：比照上面排序模式的做法，讓每一列的圈都貼齊右緣（2026-11-24）。
+   原本圈靠 margin-left: auto 貼右，但可展開的列有 .is-mobile .gn-thaskids { padding-right: 42px }
+   （(0,2,0)）、其他列只有 8px → 圈在兩種列之間左右錯開 34px。
+     ① 內距一律還原成 8px：.is-mobile .gn-tree-selmode .gn-tnode[data-gn-folder] ＝ (0,4,0) > (0,2,0)
+     ② 箭頭往左讓到圈的左邊：原規則 .is-mobile .gn-tslot > .gn-tcaret 是 (0,3,0)，這裡 (0,6,0)。
+        right: 26px ＝ 圈佔的 8＋16px 再留 2px（同排序模式「把手 44px → 箭頭 right: 46px」的算法）。
+        只認資料夾列：最愛標題列也在同一棵樹裡、也有 .gn-tcaret，但它沒有圈，不該跟著移。
+     ③ 可展開的列用圈的左外距留出箭頭的位置（36px ≈ 箭頭 34px＋一點間隔，同排序模式）：
+        (0,4,1)，贏過圈本身的 .gn-tree-selmode .gn-tnode[data-gn-folder]::before（(0,3,1)）。
+        名稱是 flex: 1，圈仍會被擠到最右，margin-left 從 auto 換成定值不影響貼右。
+        右緣 ← [8][圈 16][2][箭頭 34]… ← 名稱 */
+.is-mobile .gn-tree-selmode .gn-tnode[data-gn-folder] { padding-right: 8px; }
+.is-mobile .gn-tree-selmode .gn-tnode[data-gn-folder] > .gn-tslot > .gn-tcaret { right: 26px; }
+.is-mobile .gn-tree-selmode .gn-thaskids[data-gn-folder]::before { margin-left: 36px; }
 .gn-tgrip svg { width: 18px; height: 18px; pointer-events: none; }
 /* 被拖起來的列：浮在其他列上面，有底色與陰影，才看得出「拿起來了」。
    底色用不透明的，否則疊在別的列上會透出底下的字。
@@ -358,6 +386,16 @@ body:not(.is-mobile) .gn-tselbar-btn:hover {
 }
 .gn-tree:hover ~ .gn-split-handle .gn-split-toggle,
 .gn-split-handle:hover .gn-split-toggle { opacity: 1; }
+/* 鍵盤焦點（2026-11-24，桌機）：這顆平常 opacity: 0，只靠 hover 浮出 → Tab 到時要自己現身。
+   特異度：本條 (0,2,0) 贏過基底 .gn-split-toggle 的 opacity: 0（(0,1,0)）；
+   上面兩條 hover 規則也是設 opacity: 1，不衝突。
+   外框用 box-shadow 疊在原本的陰影外：圓鈕 20px 很小，outline 在部分主題下會被分隔桿蓋到。 */
+:where(body:not(.is-mobile)) .gn-split-toggle:focus-visible {
+  opacity: 1;
+  outline: none;
+  color: var(--text-normal);
+  box-shadow: 0 0 0 2px var(--interactive-accent), 0 1px 3px rgba(0,0,0,.14);
+}
 .is-mobile .gn-split-toggle { display: none; }
 /* 合併工具列（桌機，2026-08-10）：橫跨兩欄的一條，麵包屑在左、**所有按鈕集中成一塊**在右。
    按鈕群組是原生的 .nav-header > .nav-buttons-container，膠囊底／hover 展開／按壓縮放
@@ -570,6 +608,24 @@ body:not(.is-mobile) .gn-bar-merged .nav-header.gn-cluster-open > .nav-buttons-c
 /* (0,2,0) 且定義在 .gn-tsel:hover 之後 → 拖曳落點色能蓋過選取色，不必 !important */
 .gn-tnode.gn-tmove { background: var(--interactive-accent); box-shadow: inset 0 0 0 1px var(--interactive-accent); }
 .gn-tmove .gn-tname, .gn-tmove .gn-tcount { color: var(--text-on-accent); }
+/* 鍵盤焦點（2026-11-24，桌機）：左樹現在可以用方向鍵走，焦點要看得到。
+   上面 .gn-tnode:focus, .gn-tnode:focus-visible { outline: none } 保留 —— 滑鼠點列不出現框；
+   :focus-visible 只在鍵盤操作時成立，這裡補一圈 inset 的主題色。
+   ⚠️ 用 inset box-shadow：不改版面尺寸，也不會被 .gn-tree-scroll 的 overflow 裁掉。
+   ⚠️ 只動 box-shadow、不動 background → 選取色（.gn-tsel）、多選色、落點色都照舊。
+   特異度（:where() 為 0）：本條 (0,2,0)，必須排在這些同為 box-shadow 的規則之後才贏：
+     .gn-tsel (0,1,0)／.gn-tsel:hover (0,2,0)：box-shadow: none —— 選取中的列也要看得到焦點
+     .gn-tnode.gn-tmulti (0,2,0)：左緣 3px 線
+     .gn-tnode.gn-tmove (0,2,0)：拖曳落點（底色已是主題色，框疊上去看不出差別，無妨）
+   多選中的列另寫 (0,3,0)：焦點框與左緣那條線一起畫，不然一聚焦就看不出它在多選裡。
+   排序中被拖起來的列 .gn-tree-reorder .gn-tnode.gn-treorder-drag 是 (0,3,0)、
+   排在前面但特異度較高 → 浮起陰影照舊贏（排序模式本來也不吃鍵盤）。 */
+:where(body:not(.is-mobile)) .gn-tnode:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--interactive-accent);
+}
+:where(body:not(.is-mobile)) .gn-tnode.gn-tmulti:focus-visible {
+  box-shadow: inset 3px 0 0 0 var(--interactive-accent), inset 0 0 0 2px var(--interactive-accent);
+}
 /* 同層排序落點：上緣 / 下緣一條主題色線 */
 /* 同層排序落點：上緣 / 下緣一條完整直線（2026-08-01）
    以前用 inset box-shadow —— 但陰影會跟著列的 border-radius: 8px 一起彎進去，
@@ -709,9 +765,13 @@ body:not(.is-mobile) .gn-tnode:not(.gn-thaskids):hover > .gn-tslot > .gn-tthumb 
 .gn-tname-input:focus {
   outline-color: var(--background-modifier-border-focus, var(--interactive-accent));
 }
+/* 數字色 --text-faint → --text-muted（2026-11-16）：Velocity 淺色實測 faint 只有 2.48:1，
+   選取列（主題色 15% 底）更掉到 2.10:1；muted 約 6.6:1，與「最愛」標題同色。
+   數字仍比名稱（--text-normal）淡一階，加上字級 11px vs 13px，主從照樣分得出來。
+   手機不顯示數字（見下方 .is-mobile .gn-tcount），這條只影響桌機。 */
 .gn-tcount {
   flex: none;
-  font-size: 11px; color: var(--text-faint);
+  font-size: 11px; color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
 
@@ -728,8 +788,10 @@ body:not(.is-mobile) .gn-tnode:not(.gn-thaskids):hover > .gn-tslot > .gn-tthumb 
   border-radius: var(--gn-card-radius, 10px); overflow: hidden; cursor: pointer;
   /* 卡片＝主底色混 4% 白（2026-07-18 使用者指定「混亮色」）：
      亮色主題＝白卡浮在 ribbon 灰底上（elevated）；深色主題＝比底亮一階的深灰卡 */
-  background: color-mix(in srgb, #fff 4%, var(--background-primary));
-  box-shadow: 0 1px 3px rgba(0,0,0,.06);
+  /* 2026-11-16：底色與陰影改成「變數優先、原值當 fallback」。
+     變數只在桌機深色定義（見檔尾「桌機深色的卡片」）→ 亮色與手機完全沒變。 */
+  background: var(--gn-card-surface, color-mix(in srgb, #fff 4%, var(--background-primary)));
+  box-shadow: var(--gn-card-shadow, 0 1px 3px rgba(0,0,0,.06));
   /* ⚠️ 只過渡 transform（compositor-only）。
      以前連 box-shadow 一起過渡：18px 模糊的陰影每一幀都要重新光柵化，
      滑鼠掃過卡片牆時同時有一整排在做這件事 → 掉幀。
@@ -741,10 +803,19 @@ body:not(.is-mobile) .gn-tnode:not(.gn-thaskids):hover > .gn-tslot > .gn-tthumb 
 /* hover 一律加 body:not(.is-mobile)：觸控裝置點過的 :hover 會黏住不放 */
 body:not(.is-mobile) .gn-card:hover {
   transform: scale(1.02) translateY(-2px);
-  box-shadow: 0 6px 18px rgba(0,0,0,.12);
+  box-shadow: var(--gn-card-shadow-hover, 0 6px 18px rgba(0,0,0,.12));
   z-index: 2;
 }
 .gn-card.gn-card-dragging { opacity: .4; }
+/* 卡片的鍵盤焦點（2026-11-24，桌機）。
+   ⚠️ 上面說「不能用 .gn-card 的 outline」指的是**畫在卡片內**的框（被 .gn-body 的底色蓋掉）。
+      這裡 outline-offset 是正的、畫在卡片外面那 2px —— 子元素被 .gn-card 的 overflow:hidden
+      裁在卡片框內，蓋不到外面；卡片間距 16px，也不會被隔壁卡蓋住。
+   特異度 (0,2,0)：目前沒有任何規則對 .gn-card 設 outline，不必搶。 */
+:where(body:not(.is-mobile)) .gn-card:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 2px;
+}
 /* 目前開啟的筆記卡（淡色塊）/ 多選中的卡片（外框＋選取色）：全部畫在偽元素上。
    ⚠️ 2026-08-09 修正：**不能用 .gn-card 的 outline**。圖片卡的 .gn-body 是
       position:relative + z-index:1 + background:inherit（hover 上滑蓋住圖片下緣用的），
@@ -765,7 +836,7 @@ body:not(.is-mobile) .gn-card:hover {
       混實色是為了讓 1px 線不透出底色（Velocity 把 --interactive-accent 定成 rgba(…,.875)，
       細線會灰濛濛）。色塊本來就該半透明、讓卡片內容透出來，直接用它才對。 */
 .gn-card-active::before {
-  background: color-mix(in srgb, var(--interactive-accent) 8%, transparent);
+  background: color-mix(in srgb, var(--interactive-accent) var(--gn-active-fill, 8%), transparent);
 }
 /* ⚠️ 細線用 color-mix 把 accent 混到**不透明底色**上，得到一個保證實心的顏色。
    直接用 var(--interactive-accent) 會透（Velocity 定義成 rgba(…, .875)），
@@ -797,6 +868,13 @@ body:not(.is-mobile) .gn-card:hover {
   border: 1px solid var(--background-modifier-border);
   box-shadow: 0 4px 16px rgba(0,0,0,.16);
 }
+/* 手機：動作列要浮在底部工具列上方，距離跟著工具列高度走（2026-11-24）。
+   原本兩個平台共用寫死的 70px ＝ 當時的工具列高 58px（--gn-bar-h）＋ 12px 間距；
+   工具列一改高（調 --gn-bar-pt／--gn-bar-btn）動作列就會被蓋住或離太遠。
+   改成 --gn-bar-h ＋ 12px，現值算出來仍是 70px，畫面位置不變。
+   桌機沒有底部工具列（工具列在頂部），--gn-bar-h 也只定義在 body.is-mobile → 維持上面的 70px。
+   特異度 (0,2,0) 贏過 .gn-selbar 的 (0,1,0)。 */
+.is-mobile .gn-selbar { bottom: calc(var(--gn-bar-h) + 12px); }
 .gn-selbar-count { font-size: 12px; font-weight: 600; color: var(--text-normal); padding: 0 8px 0 4px; }
 .gn-selbar-btn {
   width: 34px; height: 34px; display: flex; align-items: center; justify-content: center;
@@ -840,7 +918,7 @@ body:not(.is-mobile) .gn-card:hover {
 .gn-card.gn-has-img .gn-date {
   order: 3;                                   /* 日期一律最後 */
   margin: 6px 0 0;
-  color: var(--text-faint); text-shadow: none;
+  color: var(--gn-date-color, var(--text-muted)); text-shadow: none;
 }
 /* 有底色的圖片卡：文字改用對比色 */
 .gn-card-colored.gn-has-img .gn-title { color: var(--gn-card-fg); }
@@ -881,9 +959,16 @@ body:not(.is-mobile) .gn-card.gn-has-img .gn-fileicon { min-height: 56.25cqw; } 
 .gn-title { order: 1; }
 .gn-preview { order: 3; }
 .gn-date { order: 4; }
+/* 小字的顏色 --text-faint → --text-muted（2026-11-29，比照 11-16 的 .gn-tcount）：
+   Velocity 淺色實測 faint 只有 2.48:1，10–11px 的字幾乎讀不到；muted 約 6.6:1。
+   這次一起改的：卡片日期（三處 var(--gn-date-color, …) 的後備值）、換圖視窗的檔名、
+   「更多」面板的數值提示、搜尋結果的路徑、圖示選擇器的提示。
+   主從靠字級（10–11px vs 標題 13px 以上）維持，不靠再淡一階的顏色。
+   桌機深色原本就用 --gn-date-color 指到 muted，現在只是所有情況一致。
+   沒動的：排序把手的圖示、選取圈的邊框 —— 那是圖形不是文字，faint 是刻意的。 */
 .gn-date {
   margin: 7px 0 0;
-  font-size: 10px; letter-spacing: .04em; color: var(--text-faint);
+  font-size: 10px; letter-spacing: .04em; color: var(--gn-date-color, var(--text-muted));
   font-variant-numeric: tabular-nums;
 }
 .gn-title {
@@ -897,7 +982,21 @@ body:not(.is-mobile) .gn-card.gn-has-img .gn-fileicon { min-height: 56.25cqw; } 
   display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden;
 }
 
-/* 卡片底色（feature 1）：底色 + 對比字色（--gn-card-fg 由 JS 設定）
+/* 卡片底色（feature 1）：底色 + 對比字色。
+   2026-11-16 起 JS 只給兩個「原料」：--gn-card-tone（粉彩底）與 --gn-card-ink（深色字），
+   實際用哪個當底、哪個當字由這裡決定（卡片的行內 background 是 var(--gn-colored-bg)）：
+     亮色 → 粉彩底、深色字（與改動前相同）
+     深色 → 反過來：深色調當底、粉彩當字。粉彩底在深色牆上是整面最亮的色塊，太刺眼。
+   深色的底＝ ink 與「一般卡片的面」各半，再混一點粉彩把彩度提回來。
+   一般卡片的面由 --gn-colored-base 提供（桌機、手機深色各自定義，見檔尾）；
+   兩邊都沒定義時退回 --background-primary。 */
+.gn-card-colored { --gn-colored-bg: var(--gn-card-tone); --gn-card-fg: var(--gn-card-ink); }
+.theme-dark .gn-card-colored {
+  --gn-colored-bg: color-mix(in srgb, var(--gn-card-tone) 14%,
+    color-mix(in srgb, var(--gn-card-ink) 50%, var(--gn-colored-base, var(--background-primary))));
+  --gn-card-fg: var(--gn-card-tone);
+}
+/* （以下是原本的說明）底色 + 對比字色（--gn-card-fg 由上面決定）
    📌 editorial 的 .gn-datebox-day/-my 不能寫在這裡：那邊本尊規則是
       `.gn-root.gn-imgcard-editorial .gn-datebox-day`＝(0,3,0)，這裡只有 (0,2,0) 蓋不過。
       → 補在 editorial 區塊裡（搜 "上過色的卡片"）。 */
@@ -956,7 +1055,7 @@ body:not(.is-mobile) .gn-card.gn-has-img .gn-fileicon { min-height: 56.25cqw; } 
 .gn-fav-head > .gn-tslot > .gn-tthumb { display: flex; }
 .gn-fav-title { font-size: 13px; font-weight: 600; color: var(--text-muted); }   /* 與 .gn-tname 同字級（2026-07-18） */
 .is-mobile .gn-fav-title { font-size: 17px; }   /* 手機同 .is-mobile .gn-tname */
-.gn-fav-count { font-size: 10px; color: var(--text-faint); font-variant-numeric: tabular-nums; margin-left: auto; }
+.gn-fav-count { font-size: 10px; color: var(--text-muted); font-variant-numeric: tabular-nums; margin-left: auto; }   /* faint → muted（2026-11-16，同 .gn-tcount 的理由） */
 .gn-fav-collapsed { padding-bottom: 0; }
 /* （2026-07-25 還原）最愛列的資料夾／檔案圖示加回來。
    ⚠️ 這條要蓋掉上面 .gn-tthumb-folder 的規則（若日後又把資料夾圖示藏起來），
@@ -1020,7 +1119,8 @@ body:not(.is-mobile) .gn-card.gn-has-img .gn-fileicon { min-height: 56.25cqw; } 
    若日後又遇到 vault snippet 焦土規則把卡片掃成透明，先修 snippet，別在這裡加回不同底色。） */
 .is-mobile .gn-tree-scroll, .is-mobile .gn-main { touch-action: pan-y; }   /* 子欄只吃垂直捲動；水平由 JS 接管 */
 .is-mobile .gn-split-handle { display: none; }
-.is-mobile .gn-collapse-btn { display: none; }   /* 手機用滑動切換，不需收合鈕 */
+/* （2026-11-24 移除）.is-mobile .gn-collapse-btn { display: none }：收合鈕 2026-08-10 已從工具列拿掉
+   （見 gallery.js「工具列的『展開左欄』鈕」那段註解），不再有元素掛這個 class。 */
 .is-mobile .gn-tree-scroll { padding-right: 8px; }
 /* 手機：gn-root 本身就是 .view-content，真正的父層是 .workspace-leaf-content。
    讓父層成為 flex 直向、gn-root 撐滿剩餘高度，底部工具列才會貼底、不留白。 */
@@ -1143,7 +1243,7 @@ body:not(.is-mobile) .gn-swap-cell:hover { transform: scale(1.03); box-shadow: 0
 }
 .gn-swap-name {
   padding: 5px 7px;
-  font-size: 10px; color: var(--text-faint);
+  font-size: 10px; color: var(--text-muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .gn-swap-empty { padding: 24px 4px; font-size: 13px; color: var(--text-muted); text-align: center; }
@@ -1261,6 +1361,14 @@ body:not(.is-mobile) .gn-swap-cell:hover { transform: scale(1.03); box-shadow: 0
   color: var(--text-normal); font-size: 13px;
 }
 :where(body:not(.is-mobile)) .gn-more-row:hover, .gn-more-row:active { background: var(--background-modifier-hover); }
+/* 浮層列的鍵盤焦點（2026-11-24，桌機）：與 hover 同一個底色，再加一圈 inset 主題色 ——
+   只有底色的話，滑鼠停在另一列時會有兩列長得一模一樣，分不出鍵盤在哪。
+   (0,2,0)，排在 hover／active（同為 (0,2,0)）之後；outline 一併拿掉，避免與原生焦點框疊兩層。 */
+:where(body:not(.is-mobile)) .gn-more-row:focus-visible {
+  outline: none;
+  background: var(--background-modifier-hover);
+  box-shadow: inset 0 0 0 2px var(--interactive-accent);
+}
 .gn-more-icon { display: flex; align-items: center; color: var(--text-muted); }
 .gn-more-icon svg { width: 16px; height: 16px; }
 .gn-more-text { flex: 1; }
@@ -1274,16 +1382,13 @@ body:not(.is-mobile) .gn-swap-cell:hover { transform: scale(1.03); box-shadow: 0
 
 /* 「更多」面板：標籤篩選區 */
 .gn-more-label { display: flex; align-items: center; justify-content: space-between; }
-.gn-more-clear {
-  font-size: 10px; font-weight: 600; letter-spacing: 0; text-transform: none;
-  color: var(--text-faint); cursor: pointer; padding: 0 2px;
-}
-:where(body:not(.is-mobile)) .gn-more-clear:hover { color: var(--interactive-accent); }
+/* （2026-11-24 移除）.gn-more-clear 與它的 :hover：src 的 JS／TS 已沒有任何地方產生這個 class
+   （標籤篩選 2026-08-11 起改由內嵌的 .gn-tagbar 負責，清除鈕是 .gn-tagbar-clear）。 */
 /* 卡片大小的即時回饋（欄數 × 實際欄寬）：靠右、跟 label 同一行 */
 .gn-more-hint {
   float: right;
   font-size: 10px; font-weight: 600; letter-spacing: 0; text-transform: none;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-variant-numeric: tabular-nums;   /* 拖曳時數字寬度不跳 */
 }
 .gn-zoom:disabled { opacity: .4; cursor: default; }
@@ -1296,6 +1401,12 @@ body:not(.is-mobile) .gn-swap-cell:hover { transform: scale(1.03); box-shadow: 0
   background: color-mix(in srgb, var(--interactive-accent) 22%, transparent);
 }
 :where(body:not(.is-mobile)) .gn-head-tag:hover { background: color-mix(in srgb, var(--interactive-accent) 34%, transparent); }
+/* 表頭「#tag ✕」的鍵盤焦點（2026-11-24，桌機）：膠囊底已是淡主題色，外加一圈實色框。
+   .gn-wall-chips 沒有 overflow 裁切，外框畫在膠囊外面不會被切掉。(0,2,0)，沒有對手。 */
+:where(body:not(.is-mobile)) .gn-head-tag:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 1px;
+}
 
 /* 「更多」面板：標籤膠囊區 —— 標籤多時限高 + 捲動（沿用細捲軸樣式）
    上下各一條灰線：明確標出「這是一個被裁切的捲動區」，膠囊切一半時才不會像壞掉 */
@@ -1303,29 +1414,11 @@ body:not(.is-mobile) .gn-swap-cell:hover { transform: scale(1.03); box-shadow: 0
    （手機改用牆內表頭的標籤鈕 + .gn-tagbar），沒有任何 DOM 會命中這個 class 了。
    ⚠️ .gn-more-chip 要留著 —— fillTagChips() 仍在用（gallery.js:2375）。 */
 
-/* ===== 設定頁：依功能分組，標題用左對齊的 H2（正常字色，不吃主題的彩色 heading） ===== */
-.gn-settings h2.gn-set-h {
-  margin: 26px 0 4px;
-  padding: 0;
-  text-align: left;
-  font-size: 1.15em;
-  font-weight: 700;
-  line-height: 1.3;
-  color: var(--text-normal);   /* 蓋掉主題對 h2 的著色（靠選擇器的 h2 提高特異度，見規則開頭） */
-  border: none;
-}
-/* 第一組緊貼頂端，不要多一截空白 */
-.gn-settings .gn-set-h:first-child { margin-top: 4px; }
-/* 分組之間拉一條細線，視覺上更好切 */
-.gn-settings .gn-set-h:not(:first-child) {
-  padding-top: 22px;
-  border-top: 1px solid var(--background-modifier-border);
-}
-.gn-settings .gn-set-desc {
-  margin: 0 0 10px;
-  text-align: left;
-  color: var(--text-muted);
-}
+/* ===== 設定頁的分組標題 =====
+   （2026-11-24 移除）.gn-settings h2.gn-set-h 與 .gn-set-desc 共 4 條規則。
+   分組標題改用原生 Setting.setHeading()（上架規範），原生的 .setting-item-heading
+   本來就是左對齊、正常字色、組與組之間有分隔線 —— 原本這組規則要做的事原生都做了，
+   而且已經沒有任何 DOM 會命中 h2.gn-set-h / .gn-set-desc。 */
 
 /* 分批渲染的哨兵（捲到它就補下一批卡片）——本身不佔視覺空間 */
 .gn-wall-sentinel { height: 1px; margin-top: 8px; }
@@ -1359,7 +1452,7 @@ body:not(.is-mobile) .gn-swap-cell:hover { transform: scale(1.03); box-shadow: 0
   border-radius: 4px; padding: 0 4px; line-height: 1.5;
 }
 .gn-search-sug-path {
-  font-size: 11px; color: var(--text-faint);
+  font-size: 11px; color: var(--text-muted);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .gn-search-sug-snippet {
@@ -1425,7 +1518,10 @@ body:not(.is-mobile) .gn-swap-cell:hover { transform: scale(1.03); box-shadow: 0
   opacity: 0; transition: opacity .18s;
   pointer-events: none;   /* 點擊穿透給卡片本體 */
 }
-.gn-root:not(.gn-imgcard-stacked):not(.gn-imgcard-editorial) .gn-card.gn-has-img:hover .gn-body { opacity: 1; }
+.gn-root:not(.gn-imgcard-stacked):not(.gn-imgcard-editorial) .gn-card.gn-has-img:hover .gn-body,
+/* 鍵盤聚焦時也要看得到標題（2026-11-24）：鍵盤沒有 hover，不補的話 Tab 到 Photo 卡只看到一張圖。
+   與 hover 那條同為 (0,7,0)、同一個宣告。（手機另有常駐規則，不受影響） */
+.gn-root:not(.gn-imgcard-stacked):not(.gn-imgcard-editorial) .gn-card.gn-has-img:focus-visible .gn-body { opacity: 1; }
 .is-mobile .gn-root:not(.gn-imgcard-stacked):not(.gn-imgcard-editorial) .gn-card.gn-has-img .gn-body { opacity: 1; padding-top: 18px; }   /* 手機沒 hover → 常駐 */
 .gn-root:not(.gn-imgcard-stacked):not(.gn-imgcard-editorial) .gn-card.gn-has-img .gn-title { color: #fff; text-shadow: 0 1px 2px rgba(0, 0, 0, .35); }
 .gn-root:not(.gn-imgcard-stacked):not(.gn-imgcard-editorial) .gn-card.gn-has-img .gn-date { color: rgba(255, 255, 255, .78); }
@@ -1442,7 +1538,7 @@ body:not(.is-mobile) .gn-swap-cell:hover { transform: scale(1.03); box-shadow: 0
   opacity: 1; pointer-events: auto;
 }
 .gn-root:not(.gn-imgcard-stacked):not(.gn-imgcard-editorial) .gn-card.gn-has-img.gn-icon-cover .gn-title { color: var(--text-normal); text-shadow: none; }
-.gn-root:not(.gn-imgcard-stacked):not(.gn-imgcard-editorial) .gn-card.gn-has-img.gn-icon-cover .gn-date { color: var(--text-faint); text-shadow: none; }
+.gn-root:not(.gn-imgcard-stacked):not(.gn-imgcard-editorial) .gn-card.gn-has-img.gn-icon-cover .gn-date { color: var(--gn-date-color, var(--text-muted)); text-shadow: none; }
 
 /* ===== 圖片卡版面③「編輯風索引卡」（imageCardLayout='editorial'，2026-07-20 新增）=====
    版型（2026-08-04 大翻面）：**左上標題＋內文 / 左下大日數・小月年 / 右下小方縮圖**。
@@ -1462,13 +1558,18 @@ body:not(.is-mobile) .gn-swap-cell:hover { transform: scale(1.03); box-shadow: 0
      改吃滑桿的值之後仍維持這個比例：滑桿上限 10（＝現行預設）時這裡算出 16px，
      與改動前完全一致；滑到 0 時三種版型一起變直角。 */
   border-radius: calc(var(--gn-card-radius, 10px) * 1.6 * var(--gn-ed));
-  background: var(--background-primary);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, .06), 0 8px 24px rgba(0, 0, 0, .05);
+  background: var(--gn-card-surface, var(--background-primary));
+  box-shadow: var(--gn-card-shadow, 0 1px 3px rgba(0, 0, 0, .06), 0 8px 24px rgba(0, 0, 0, .05));
 }
 /* 縮圖／檔型圖示：**右下角**小方卡（2026-08-04 改版；原本在左上角）。
-   留在正常流（order 3 ＝ 排在文字之後）→ 卡片高度自動含縮圖，不必手動預留空間。 */
+   留在正常流（order 3 ＝ 排在文字之後）→ 卡片高度自動含縮圖，不必手動預留空間。
+   ⚠️ 檔型圖示那條要帶 .gn-has-img（2026-11-24 修）：原本寫 `.gn-card .gn-fileicon` 只有 (0,4,0)，
+      輸給桌機的 body:not(.is-mobile) .gn-card.gn-has-img .gn-fileicon（(0,4,1)，min-height: 56.25cqw）
+      → 下面的 min-height: 0 沒生效，canvas／base／pdf 的小方塊被撐成直長方形。
+      補上後是 (0,5,0)。檔型圖示只會出現在掛了 .gn-has-img 的卡上（見 gallery.js 建立 .gn-fileicon 處），
+      所以範圍沒有變窄；手機那條 .is-mobile … .gn-card .gn-fileicon 同為 (0,5,0)、寫在後面，照樣接手。 */
 .gn-root.gn-imgcard-editorial .gn-card.gn-has-img > img,
-.gn-root.gn-imgcard-editorial .gn-card .gn-fileicon {
+.gn-root.gn-imgcard-editorial .gn-card.gn-has-img .gn-fileicon {
   order: 3;
   align-self: flex-end;   /* 靠右 → 右下角 */
   /* 寬度上限（兩道，取小的）：
@@ -1582,13 +1683,13 @@ body:not(.is-mobile) .gn-swap-cell:hover { transform: scale(1.03); box-shadow: 0
 /* ===== 自動卡片底色（2026-07-20；設定 → 卡片牆 →「依封面圖自動決定卡片底色」）=====
    JS 抽出封面圖主色寫進 --gn-tint，這裡混入主題底色。
    ⚠️ 只混 14%：直接塗原色會讓標題/日期看不清，且彩度高的圖會讓整牆很吵。
-      想更濃/更淡 → 只改這個百分比。
+      想更濃/更淡 → 只改這個百分比（手機深色另有一條同為 14% 的，搜「手機深色的自動卡片底色」，2026-11-24）。
    ⚠️ 必須排在「.gn-card 基礎底色」與「editorial 卡片底色」之後才蓋得過（同特異度後者勝）。
    ⚠️ 手動上色（.gn-card-colored）用 :not() 排除 → 右鍵指定的色永遠優先。 */
 .gn-card.gn-card-tinted:not(.gn-card-colored),
 .gn-root.gn-imgcard-editorial .gn-card.gn-card-tinted:not(.gn-card-colored),
 .gn-root.gn-imgcard-editorial .gn-card.gn-has-img.gn-card-tinted:not(.gn-card-colored) {
-  background: color-mix(in srgb, var(--gn-tint) 14%, var(--background-primary));
+  background: color-mix(in srgb, var(--gn-tint) 14%, var(--gn-card-surface, var(--background-primary)));
 }
 
 /* 手機：圖片卡最小比例 1:1（2026-07-19）——寬幅圖不再變成扁扁一小條。
@@ -1611,6 +1712,19 @@ body:not(.is-mobile) .gn-swap-cell:hover { transform: scale(1.03); box-shadow: 0
       想再調：16% ≈ 38 階；20% ≈ 47 階（偏亮、會開始像卡片自己在發光）。 */
 .is-mobile.theme-dark .gn-card {
   background: color-mix(in srgb, #fff 16%, var(--gn-mobile-bg));
+}
+/* 手機深色的自動卡片底色（2026-11-24 修）。
+   上面這條 (0,3,0) 與自動底色的 .gn-card.gn-card-tinted:not(.gn-card-colored)（(0,3,0)）同分、
+   又寫在後面 → 手機深色下 Photo／Museum 的染色整個消失；Editor 因為自動底色那邊另有
+   (0,5,0)／(0,6,0) 的選擇器而照樣染色 —— 三種版型不一致，看得出不是刻意要蓋掉染色。
+   ⚠️ 不能單純把自動底色那條的特異度拉高：它混的是 --gn-card-surface，手機沒定義 → 退回
+      --background-primary（手機深色是純黑），卡片會比 view 底還暗，正是上面那段說的「凹陷」。
+      所以改混在「手機深色的卡片面」上（--gn-colored-base，見檔尾，值與上面這條的 background 相同），
+      做法同上色卡片在深色下的算法。14% 與自動底色那條相同，要調濃淡兩處一起改。
+   特異度 (0,6,0)：贏過上面這條 (0,3,0)、editorial 卡片面 (0,4,0)，
+   與自動底色最長的那條 (0,6,0) 同分、寫在後面所以贏。右鍵手動上色仍由 :not() 排除。 */
+.is-mobile.theme-dark .gn-root .gn-card.gn-card-tinted:not(.gn-card-colored) {
+  background: color-mix(in srgb, var(--gn-tint) 14%, var(--gn-colored-base, var(--background-primary)));
 }
 .is-mobile .gn-card { container-type: inline-size; }
 .is-mobile .gn-card.gn-has-img > img {
@@ -1778,8 +1892,28 @@ body:not(.is-mobile) .gn-card:not(.gn-has-img) .gn-date { margin-top: auto; padd
   /* JS 那側由 motionOk() 擋掉（連 class 都不掛），這裡收拾萬一殘留的情況 */
   .gn-btn-leaving, .gn-btn-entering, .gn-bar-search, .gn-bar-search-leaving { animation: none; }
   .gn-tnode, .gn-tslot > .gn-tthumb, .gn-tslot > .gn-tcaret { transition: none; }
+  /* ⚠️ 下面兩條要照抄原規則的完整選擇器（2026-11-24 修）。媒體查詢不增加特異度，
+     原本寫成短的版本從來沒生效過：
+       · 不能展開的列的圖示過渡：原規則 .gn-tnode:not(.gn-thaskids) > .gn-tslot > .gn-tthumb 是 (0,4,0)，
+         上一行的 .gn-tslot > .gn-tthumb 只有 (0,2,0) 蓋不過 → 補一條同為 (0,4,0) 的，寫在後面所以贏。
+       · hover 放大：原規則 body:not(.is-mobile) .gn-tnode:not(.gn-thaskids):hover > … 是 (0,6,1)，
+         以前這裡少了 body:not(.is-mobile) 只有 (0,5,0)。 */
+  .gn-tnode:not(.gn-thaskids) > .gn-tslot > .gn-tthumb { transition: none; }
   .gn-tnode:active { transform: none; }
-  .gn-tnode:not(.gn-thaskids):hover > .gn-tslot > .gn-tthumb { transform: none; }
+  body:not(.is-mobile) .gn-tnode:not(.gn-thaskids):hover > .gn-tslot > .gn-tthumb { transform: none; }
+  /* 之前漏掉的四組過渡（2026-11-24 補）。四條都與原規則同特異度、寫在後面所以贏：
+       卡片 hover 浮起        .gn-card                             (0,1,0)
+       手機雙欄左右平移      .is-mobile .gn-tree／.is-mobile .gn-main (0,2,0)
+         （手指拖曳中 JS 會用 inline style 蓋 transition，放開後清回空字串、交還給 CSS，
+           所以這條在「放開吸附」那一下會生效）
+       卡片釘選角標          .gn-card-pin                         (0,1,0)
+       換圖對話框的格子      .gn-swap-cell                        (0,1,0)
+     只拿掉「過渡」，hover 的最終外觀（浮起、放大）照舊，只是不再有補間。 */
+  .gn-card { transition: none; }
+  .is-mobile .gn-tree,
+  .is-mobile .gn-main { transition: none; }
+  .gn-card-pin { transition: none; }
+  .gn-swap-cell { transition: none; }
 }
 
 /* ═══ 原生 lightbox 的動作膠囊（2026-07-31）═══
@@ -1896,6 +2030,18 @@ body:not(.is-mobile) .gn-card:not(.gn-has-img) .gn-date { margin-top: auto; padd
   border: none;
   padding: 4px 10px;
 }
+/* 標籤晶片的鍵盤焦點（2026-11-24，桌機）。
+   ⚠️ 用 inset box-shadow，不用外框：.gn-tagbar 與 .gn-tagbar-inner 都是 overflow:hidden（收合動畫要裁），
+      畫在晶片外面的框在最左、最上那幾顆會被切掉一半。
+   選中的晶片底色就是主題色 → 主題色的框看不見，改用 --text-on-accent（主題色上的字色）。
+   特異度：兩條都是 (0,2,0)，選中那條寫在後面所以贏；晶片目前沒有任何 box-shadow 規則要搶。 */
+:where(body:not(.is-mobile)) .gn-more-chip:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--interactive-accent);
+}
+:where(body:not(.is-mobile)) .gn-more-chip-on:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--text-on-accent);
+}
 .gn-tagbar-clear {
   font-size: 11px; color: var(--text-muted); cursor: pointer;
   padding: 4px 6px; border-radius: 999px;
@@ -1908,7 +2054,7 @@ body:not(.is-mobile) .gn-card:not(.gn-has-img) .gn-date { margin-top: auto; padd
 .gn-iconpick-modal .gn-input { width: 100%; margin-bottom: 8px; }
 .gn-iconpick-hint {
   font-size: var(--font-ui-smaller);
-  color: var(--text-faint);
+  color: var(--text-muted);
   margin-bottom: 8px;
 }
 /* 捲動容器：哨兵是它的子元素、網格的兄弟 —— 放進網格裡會佔掉一格版位 */
@@ -1933,7 +2079,10 @@ body:not(.is-mobile) .gn-card:not(.gn-has-img) .gn-date { margin-top: auto; padd
   color: var(--text-muted);
   cursor: var(--cursor, pointer);
 }
-body:not(.is-mobile) .gn-iconpick-cell:hover {
+/* 2026-11-24 改成 :where()：原本 body:not(.is-mobile) .gn-iconpick-cell:hover 是 (0,2,1)，
+   蓋過下面「目前選用」的 .gn-iconpick-cell.gn-iconpick-on（(0,2,0)）→ 桌機滑過選用中的圖示，
+   主題色淡底會變成灰底。改寫後兩者同為 (0,2,0)，選用那條寫在後面所以贏。 */
+:where(body:not(.is-mobile)) .gn-iconpick-cell:hover {
   background: var(--background-modifier-hover);
   color: var(--text-normal);
 }
@@ -2031,3 +2180,35 @@ body.gn-drawer-skin.is-mobile .gn-root.gn-search-on .gn-main,
 body.gn-drawer-skin.is-mobile .gn-root.gn-search-on .gn-tree-scroll {
   padding-top: 8px;
 }
+
+/* ═══ 桌機深色的卡片（2026-11-16）═══
+   問題：深色主題的牆面比 --background-primary 亮（Velocity 實測牆 ≈ rgb(38,38,40)、primary ≈ rgb(30,30,31)），
+        而卡片底色是從 primary 算的 → Editorial 卡比牆暗（凹陷），其餘版型幾乎與牆同色（消失）；
+        陰影是 6% 的黑，打在深色底上等於沒有。
+   做法：只定義變數，由前面各條規則的 var(…, 原值) 接手 —— 不新增任何會改變特異度先後的規則。
+   範圍：只有桌機。手機深色有自己的一套（.is-mobile.theme-dark .gn-card，底是 --gn-mobile-bg）。
+   想再調：
+     --gn-card-surface  卡片面。10% ≈ rgb(52)；8% ≈ 48（更貼牆）；12% ≈ 57（更浮）
+     --gn-card-shadow   深色靠「一圈極淡的亮邊」交代邊界，黑影只是輔助
+     --gn-date-color    日期。面變亮之後 --text-faint 只剩約 2:1，改用 muted
+     --gn-active-fill   目前開啟的卡的主題色填充（亮色是 8%，深色同樣的量看不太出來）
+     --gn-colored-base  上色卡片在深色下的基準面（＝一般卡片的面） */
+body.theme-dark:not(.is-mobile) .gn-root {
+  --gn-card-surface: color-mix(in srgb, #fff 10%, var(--background-primary));
+  --gn-card-shadow: 0 0 0 1px rgba(255, 255, 255, .05), 0 1px 3px rgba(0, 0, 0, .28);
+  --gn-card-shadow-hover: 0 0 0 1px rgba(255, 255, 255, .08), 0 8px 22px rgba(0, 0, 0, .42);
+  --gn-date-color: var(--text-muted);
+  --gn-active-fill: 11%;
+  --gn-colored-base: var(--gn-card-surface);
+}
+/* 手機深色：一般卡片的規則完全不動（.is-mobile.theme-dark .gn-card），
+   這裡只告訴「上色卡片」一般卡片的面是什麼顏色，讓它的深色調跟桌機同一個算法。
+   值必須與 .is-mobile.theme-dark .gn-card 的 background 保持一致。 */
+.is-mobile.theme-dark .gn-root {
+  --gn-colored-base: color-mix(in srgb, #fff 16%, var(--gn-mobile-bg));
+}
+/* 深色下把封面壓暗一點：白底截圖、PDF 頁面在深色牆上是整面最亮的東西。
+   滑鼠移上去還原成原色（要看真實顏色時用）。不加 transition：見 .gn-card 的陰影說明，同理。
+   只給桌機：手機沒有 hover 可以還原，而且 filter 對一整屏圖片不便宜。 */
+body.theme-dark:not(.is-mobile) .gn-card img { filter: brightness(.86); }
+body.theme-dark:not(.is-mobile) .gn-card:hover img { filter: none; }

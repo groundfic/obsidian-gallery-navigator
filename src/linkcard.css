@@ -199,7 +199,10 @@
   min-height: 0;
   transition: none; /* 平移縮放時避免 transition 觸發 repaint */
 }
-.lcp-card--canvas:hover,
+/* hover 只給桌機（2026-11-24）：手機點過會黏住，那張卡的底色就一直停在 hover 色。
+   :where() 特異度為 0，所以仍是 (0,2,0)，與原本的 .lcp-card--canvas:hover 相同，先後關係不變
+   （下面 .lcp-card--canvas.lcp-card--tinted:hover (0,3,0) 照樣蓋得過它）。 */
+:where(body:not(.is-mobile)) .lcp-card--canvas:hover,
 .lcp-card--canvas:active {
   background: var(--background-primary);
 }
@@ -295,7 +298,11 @@
   background-size: 44px 44px;
   background-repeat: no-repeat;
 }
-.lcp-card--tinted .lcp-thumb--icon {
+/* ⚠️ 選擇器刻意多帶一個 .lcp-thumb（2026-11-24）。
+   原本寫 .lcp-card--tinted .lcp-thumb--icon（0,2,0），被檔案最後面「圖片載入前的底色」那條
+   .lcp-card--tinted .lcp-thumb（同為 0,2,0、寫在後面）蓋掉，icon 底色一直是 0.18 的淡染，
+   不是這裡要的「主色底」。提高到 (0,3,0)，不受規則先後影響。 */
+.lcp-card--tinted .lcp-thumb.lcp-thumb--icon {
   background-color: rgba(var(--lcp-tint), 0.85);
 }
 

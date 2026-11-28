@@ -4,8 +4,7 @@ import {
 	Notice,
 	TFile,
 	Platform,
-	Plugin,
-	PluginSettingTab,
+	normalizePath,
 	requestUrl,
 	Scope,
 	Setting,
@@ -54,12 +53,16 @@ class MocIndex {
 
 	/** 必要時重建索引（檔案有變動才重讀）。回傳是否有可用的 MOC。 */
 	async ensure(mocPath: string): Promise<boolean> {
-		const p = (mocPath || "").trim();
-		if (!p) {
+		const raw = (mocPath || "").trim();
+		if (!raw) {
 			this.groups.clear();
 			this.path = "";
 			return false;
 		}
+		// 使用者在設定頁手打的路徑可能帶開頭的「/」、反斜線或連續斜線，
+		// getAbstractFileByPath 只認正規化後的 vault 路徑（2026-11-24）。
+		// 空字串要在這之前擋掉：normalizePath("") 會回傳 "/"
+		const p = normalizePath(raw);
 		const file = this.app.vault.getAbstractFileByPath(p);
 		if (!(file instanceof TFile)) {
 			this.groups.clear();
@@ -258,7 +261,7 @@ export class PeekModule {
 
 		this.plugin.addCommand({
 			id: "peek-image",
-			name: "Preview hovered or selected image",
+			name: t("Preview hovered or selected image"),
 			callback: () => {
 				if (!this.enabled) return;
 				const img = this.hoveredImg ?? this.focusedCanvasImg();
@@ -506,7 +509,7 @@ export class PeekModule {
 			const name = url.pathname.split("/").pop();
 			return { src, title: name || url.hostname, vaultPath: null };
 		} catch {
-			return { src, title: "Image", vaultPath: null };
+			return { src, title: t("Image"), vaultPath: null };
 		}
 	}
 
@@ -615,7 +618,7 @@ class PeekOverlay {
 
 		const closeBtn = header.createDiv({
 			cls: "qp-btn qp-close modal-close-button mod-raised clickable-icon",
-			attr: { "aria-label": "Close (Esc / Space)" },
+			attr: { "aria-label": t("Close (Esc / Space)") },
 		});
 		setIcon(closeBtn, "x");
 		closeBtn.addEventListener("click", () => this.close());
@@ -643,7 +646,7 @@ class PeekOverlay {
 		// 右側欄：相關圖片
 		this.sidebarEl = mainEl.createDiv({ cls: "qp-sidebar" });
 		const relTitle = this.sidebarEl.createDiv({ cls: "qp-sidebar-title" });
-		relTitle.setText("Related");
+		relTitle.setText(t("Related"));
 		this.relatedEl = this.sidebarEl.createDiv({ cls: "qp-related-grid" });
 		this.sidebarEl.style.display = "none"; // 預設隱藏，有相關圖才顯示
 
@@ -691,7 +694,7 @@ class PeekOverlay {
 		// 複製圖片（所有圖片皆可，含外部圖片）
 		const copyBtn = this.actionsEl.createDiv({
 			cls: "qp-btn",
-			attr: { "aria-label": "Copy image" },
+			attr: { "aria-label": t("Copy image") },
 		});
 		setIcon(copyBtn, "copy");
 		copyBtn.addEventListener("click", () => {
@@ -702,11 +705,12 @@ class PeekOverlay {
 		const vaultPath = info.vaultPath;
 		if (!vaultPath || !Platform.isDesktop) return;
 
-		const app = this.plugin.app as AppWithDesktopInternals;
+		/* 與 gallery.js 注入原生 lightbox 的那顆共用同一個 key（2026-11-24）：
+		   「Finder」只有 macOS 有，Windows／Linux 上不對；兩處膠囊的提示文字也該一致。 */
 		const revealBtn = this.actionsEl.createDiv({
 			cls: "qp-btn",
 			attr: {
-				"aria-label": Platform.isMacOS ? "Reveal in Finder" : "Show in file explorer",
+				"aria-label": t("Reveal in system explorer"),
 			},
 		});
 		setIcon(revealBtn, "folder");
@@ -755,10 +759,10 @@ class PeekOverlay {
 			await navigator.clipboard.write([
 				new ClipboardItem({ "image/png": blob }),
 			]);
-			new Notice("Image copied");
+			new Notice(t("Image copied"));
 		} catch (e) {
 			console.error("Image Peek copy failed", e);
-			new Notice("Could not copy this image");
+			new Notice(t("Could not copy this image"));
 		}
 	}
 

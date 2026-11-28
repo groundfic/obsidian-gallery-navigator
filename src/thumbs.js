@@ -36,6 +36,10 @@ const SKIP_UNDER_BYTES = 200 * 1024; // 小於此大小的圖不處理（省下�
 const SKIP_EXT = /\.(gif|svg)$/i;    // GIF 會失去動畫、SVG 是向量，都不轉
 const IS_IMG = /\.(png|jpe?g|webp|bmp|avif)$/i;
 
+/* 「排隊中被丟掉」的哨兵值（2026-11-24），與「做過了但失敗／不需要縮圖（null）」區分開。
+   null → 呼叫端退回原圖；THUMB_DROPPED → 根本沒開始，卡片還在畫面上就要重新排隊。見 dropPending()。 */
+const THUMB_DROPPED = Symbol('thumb-dropped');
+
 /* 縮圖檔名用的 hash。
    ⚠️ 原本是單一 32-bit djb2，數千張圖的規模下生日碰撞約千分之一量級 ——
       撞到就是兩個不同路徑共用同一個檔名，互相覆蓋、卡片顯示錯圖（很難查的那種 bug）。
@@ -139,19 +143,38 @@ class ThumbCache {
   }
 
   /* 切換資料夾時把還沒開工的項目丟掉——使用者已經捲走了，
-     繼續做只會排擠新畫面的縮圖。已經在做的那 1–2 張讓它做完（無法中斷解碼）。 */
+     繼續做只會排擠新畫面的縮圖。已經在做的那 1–2 張讓它做完（無法中斷解碼）。
+     2026-11-24：被丟掉的項目改成回呼 THUMB_DROPPED（比照 gallery.js 併發閘的 GATE_DROPPED）。
+       縮圖佇列掛在 plugin 上、所有畫廊面板共用；以前直接丟掉且不回呼，
+       同時開兩個面板時 A 換資料夾就把 B 還在排隊的縮圖丟了，B 的卡片永遠停在空白佔位。
+       現在由呼叫端判斷：卡片還在畫面上就重新排隊，已經被換掉就什麼都不做。 */
   dropPending() {
-    for (const item of this.queue) this.pending.delete(item.file.path);
-    this.queue.length = 0;
+    const dropped = this.queue.splice(0, this.queue.length);
+    for (const item of dropped) this.pending.delete(item.file.path);
+    this._notifyDropped(dropped);
   }
 
   /* 單張取消：虛擬牆把卡片卸載時呼叫（使用者已經捲過去了）。
-     只丟「還沒開工」的項目；已經在解碼的無法中斷，讓它做完（結果仍會進快取，不浪費）。 */
+     只丟「還沒開工」的項目；已經在解碼的無法中斷，讓它做完（結果仍會進快取，不浪費）。
+     2026-11-24：同一個路徑的項目可能也掛著另一個面板的回呼 → 一樣回呼 THUMB_DROPPED，理由同 dropPending。 */
   cancel(path) {
     const i = this.queue.findIndex((it) => it.file.path === path);
     if (i < 0) return;
-    this.queue.splice(i, 1);
+    const [item] = this.queue.splice(i, 1);
     this.pending.delete(path);
+    this._notifyDropped([item]);
+  }
+
+  /* 通知等待者「排隊中被丟掉了」。
+     ⚠️ 刻意延到下一個 macrotask 才回呼：dropPending 是在 beginWall 裡、整面牆重畫的途中呼叫，
+        同步回呼的話舊卡片可能還沒被移出文件，會被當成「還在畫面上」又排回去，等於沒丟。 */
+  _notifyDropped(items) {
+    if (!items || !items.length) return;
+    setTimeout(() => {
+      for (const item of items) {
+        for (const cb of item.cbs) { try { cb(THUMB_DROPPED); } catch (e) {} }
+      }
+    }, 0);
   }
 
   _pump() {
@@ -273,4 +296,4 @@ class ThumbCache {
   }
 }
 
-module.exports = { ThumbCache, THUMB_MAX };
+module.exports = { ThumbCache, THUMB_MAX, THUMB_DROPPED, hash64 };

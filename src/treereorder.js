@@ -44,9 +44,12 @@ function slotIndex(y, mids) {
  *   rows     () => 目前樹上所有資料夾列（依畫面順序）
  *   onDrop   (draggedPath, targetPath, 'before' | 'after') => void
  *            呼叫當下，所有列都還停在拖曳中的位置（被拖的在手指底下、其他的已讓位）。
- * 回傳 false ＝這一層只有它一個，沒有順序可調。
+ *   onEnd    () => void（可省略，2026-11-24）。這次拖曳結束時一定會呼叫一次 ——
+ *            放開、取消、把手被移出畫面都算，排在 onDrop 之後。
+ *            呼叫端拿它解除「拖曳中先別重畫」的旗標、補畫被延後的那一次。
+ * 回傳 false ＝這一層只有它一個，沒有順序可調（不會呼叫 onEnd）。
  */
-function startReorderDrag({ event, row, scroller, rows, onDrop }) {
+function startReorderDrag({ event, row, scroller, rows, onDrop, onEnd }) {
   const path = row.dataset.path;
   const parent = parentOf(path);
   const all = Array.from(rows());
@@ -99,6 +102,12 @@ function startReorderDrag({ event, row, scroller, rows, onDrop }) {
   let lastT = 0;
   const frame = (now) => {
     if (done) return;
+    /* 把手已經不在畫面上 → 視為取消（2026-11-24）。
+       拖到一半樹被整棵重畫（同步進檔、別台裝置的設定進來…）時，把手連同整列被換掉；
+       移除的元素收不到 pointerup／pointercancel，lostpointercapture 也改送到 document，
+       上面掛的監聽一個都等不到 → finish() 永遠不會執行，這個迴圈會一直跑下去。
+       呼叫端已經在拖曳期間把那幾條重畫延後了，這裡是最後一道保險。 */
+    if (!handle.isConnected) { finish(false); return; }
     const dt = lastT ? Math.min(now - lastT, 50) : 16;   // 分頁被卡住再回來時別一次跳太遠
     lastT = now;
     // 手指靠近上下緣 → 自動捲動，越靠邊越快
@@ -157,6 +166,7 @@ function startReorderDrag({ event, row, scroller, rows, onDrop }) {
       try { onDrop(path, target.dataset.path, zone); } catch (e) { console.error(e); }
     }
     restore();
+    if (onEnd) { try { onEnd(); } catch (e) { console.error(e); } }
   };
   const onUp = (e) => { if (e.pointerId === pid) finish(true); };
   const onCancel = (e) => { if (e.pointerId === pid) finish(false); };

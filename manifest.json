@@ -2,7 +2,7 @@
   "id": "gallery-navigator",
   "name": "Gallery Navigator",
   "version": "0.5.1",
-  "minAppVersion": "1.4.0",
+  "minAppVersion": "1.13.0",
   "description": "Visual vault navigator: folder/tag tree with a cover-image card wall, full-text search (including PDFs), image quick-look, and link preview cards.",
   "author": "Groundfic",
   "authorUrl": "https://github.com/groundfic",

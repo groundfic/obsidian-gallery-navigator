@@ -53,7 +53,7 @@ Three layouts, switchable any time from the toolbar's **⋯ More** panel — the
 - PDF text is read from the [Text Extractor](https://github.com/scambier/obsidian-text-extractor) plugin's cache when available (optional dependency — file-name search works without it)
 
 ### Extras (can be disabled individually)
-- **Image peek**: Quick Look-style image preview with share/copy actions
+- **Image peek**: Canvas has no built-in image viewer, so this fills that gap — double-click an image (double-tap on mobile) or press `Space` to open a lightbox-style preview with zoom, arrow-key navigation, and copy / reveal-in-file-explorer buttons, plus an optional sidebar of related images grouped in a MOC note. Inside notes, Obsidian's own image lightbox stays in charge; the plugin only adds a small action bar to it (copy image, and reveal in the system file explorer on desktop), which can be turned off with the **Image lightbox actions** setting
 - **Link cards**: bare URLs rendered as rich preview cards
 - **Clean links**: strips tracking parameters (`utm_*`, `xmt`, `slof`, `fbclid`, `igsh`, `gclid`…) from URLs — automatically on paste, from the editor right-click menu (one link, the selection, or the whole note), or by right-clicking a link card. Blacklist-based, so functional parameters like YouTube's `?v=` are never touched; extra/keep lists are configurable. Parameter stripping is entirely offline. Threads/Instagram `/share/` links hide their tracking code in the path instead, so expanding those to the real post URL is an opt-out network request (see below).
 
@@ -64,6 +64,7 @@ This plugin makes network requests only for the features below. Nothing is colle
 | Feature | What is sent | To where |
 |---|---|---|
 | Link previews / link cards | GET requests for URLs found in your notes, to read `og:image`/metadata | The sites your notes link to |
+| Card wall previews for notes without a cover (can be turned off in settings) | When a note with no cover image scrolls into view on the card wall, a GET request for the first external link in that note, then a GET request for the image its `og:image` points to | The linked site, and whichever host serves its `og:image` — often a third-party CDN domain rather than the site itself |
 | Site icons on link cards | The domain name of each linked site | Google favicon service (`www.google.com/s2/favicons`) |
 | Link cards for Instagram posts | The post URL being previewed, to read the author name and post text | Instagram's oEmbed endpoint (`instagram.com`) |
 | Clean links — short link expansion (on by default, can be turned off) | A GET request for the `threads.com/share/…` or `instagram.com/share/…` link being expanded, to read its `canonical` URL | Threads / Instagram |
@@ -106,9 +107,11 @@ npm install
 npm run dev        # build CSS once, then esbuild watch for JS
 npm run dev:css    # watch the CSS parts only (handy while styling)
 npm run build      # production bundle → main.js + styles.css
+npm test           # offline tests (the two Playwright ones are skipped if it isn't installed)
+npm run typecheck  # tsc --noEmit
 ```
 
-Source lives in `src/`. **Both `main.js` and `styles.css` in the plugin root are build artifacts — don't edit them directly.**
+Source lives in `src/`. **Both `main.js` and `styles.css` in the plugin root are build artifacts — don't edit them directly.** They are not tracked in git; run `npm run build` after cloning, and the release workflow rebuilds them from source.
 
 - **JS** — `src/main.js` is the entry point, bundled by esbuild.
 - **CSS** — Obsidian only loads a single `styles.css`, but 3000 lines in one file is unmaintainable, so it is assembled from parts by `scripts/build-css.mjs`:
