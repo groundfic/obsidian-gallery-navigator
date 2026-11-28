@@ -30,10 +30,24 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Install dependencies
         run: npm install
+
+      # 發版前先跑離線測試與型別檢查（2026-11-24）：以前完全不跑，壞掉的版本照樣會被簽章發布。
+      # 只跑 Node 測試——兩支 Python 測試需要 Playwright＋瀏覽器，CI 上不裝。
+      # CI 上沒有 data.json（個人資料不進 repo），statesync.test.js 會自己略過那一段。
+      - name: Test
+        run: |
+          set -e
+          for f in tests/*.test.js; do
+            echo "== $f"
+            node --no-warnings "$f"
+          done
+
+      - name: Typecheck
+        run: npm run typecheck
 
       - name: Build
         run: npm run build

@@ -29,11 +29,14 @@ ITEMS = [
     ('t4', '拖曳落點的資料夾列', False), ('t5', '隱藏的資料夾列', True), ('fav', '最愛標題列', True),
     ('sb', '多選動作列按鈕', True), ('sw', '多選動作列的刪除鈕', True), ('pin', '卡片釘選鈕', True),
     ('sc', '搜尋清除鈕', True), ('chip', '標籤晶片', True), ('chipon', '選中的標籤晶片', False),
-    ('row', '更多面板的列', True), ('mclear', '更多面板的清除', True), ('htag', '表頭標籤', True),
+    ('row', '更多面板的列', True), ('htag', '表頭標籤', True),
     ('tclear', '標籤列的清除', True), ('lb', '原生看圖器上的動作鈕', True),
     ('lc', '連結卡', True), ('lct', '染色的連結卡', True), ('ob', '連結卡的開啟鈕', True),
+    ('lcc', 'Canvas 連結卡', True),
     ('btn', '手機工具列按鈕', False), ('btnon', '手機工具列按鈕（開啟中）', False), ('qp', '自製預覽的按鈕', True),
 ]
+# （2026-11-24 拿掉）mclear（.gn-more-clear）：JS 已不再產生，CSS 也已移除。
+#                   qprel（.qp-related-cell）：Peek 一律是 lightbox，側欄 .qp-sidebar 被 display:none，畫面上看不到。
 PROPS = ['backgroundColor', 'color', 'opacity', 'transform', 'borderTopColor', 'boxShadow']
 
 def html(css, mobile):
@@ -61,7 +64,6 @@ body {{ margin:0; --background-primary:#fff; --background-secondary:#f4f4f2; --b
   <div class="gn-more-chip" id="chip" style="{BOX}">#tag</div>
   <div class="gn-more-chip gn-more-chip-on" id="chipon" style="{BOX}">#tag</div>
   <div class="gn-more-row" id="row" style="{BOX}"></div>
-  <div class="gn-more-clear" id="mclear" style="{BOX}">清除</div>
   <div class="gn-head-tag" id="htag" style="{BOX}">#tag</div>
   <div class="gn-tagbar-clear" id="tclear" style="{BOX}">清除</div>
 </div></div>
@@ -71,6 +73,7 @@ body {{ margin:0; --background-primary:#fff; --background-secondary:#f4f4f2; --b
 <div class="lcp-card lcp-card--compact" id="lc" style="{BOX}"></div>
 <div class="lcp-card lcp-card--compact lcp-card--tinted" id="lct" style="{BOX}--lcp-tint: 200, 100, 50;"></div>
 <div class="lcp-lp-inner" style="{WRAP}"><div class="lcp-open-btn" id="ob" style="{BOX}"></div></div>
+<div class="lcp-card lcp-card--canvas" id="lcc" style="{BOX}"></div>
 <div class="image-peek-overlay" style="{WRAP}"><div class="qp-header" style="{WRAP}"><div class="qp-btn" id="qp" style="{BOX}"></div></div></div>
 </body></html>"""
 

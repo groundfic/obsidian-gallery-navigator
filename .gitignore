@@ -10,3 +10,9 @@ thumb-cache/
 _backup*
 .DS_Store
 node_modules
+
+# 建置產物（2026-11-29 移出追蹤）：CI 會從原始碼重建並簽章，repo 裡留一份只會讓
+# 每個 commit 多出 300KB 的 diff，而且不保證等於 release 上的那一份。
+# ⚠️ 前面的斜線不能省 —— 少了它會連 src/main.js（進入點原始碼）一起忽略。
+/main.js
+/styles.css

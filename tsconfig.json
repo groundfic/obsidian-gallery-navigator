@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "ESNext",
+    "moduleResolution": "node",
+    "lib": ["DOM", "DOM.Iterable", "ES2020"],
+    "noEmit": true,
+    "strict": false,
+    "allowJs": false,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "types": []
+  },
+  "files": ["src/peek.ts"]
+}

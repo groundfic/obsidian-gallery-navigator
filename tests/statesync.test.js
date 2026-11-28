@@ -107,17 +107,34 @@ const ok = (name) => { console.log('  ✓ ' + name); n++; };
   ok('物件 key 順序不同不會被當成變更');
 }
 
-// （data.json 是個人資料、不進 repo；不存在就略過這一項）
+// （data.json 是個人資料、不進 repo；乾淨 clone 與 CI 上都沒有 → 印一行略過，不算失敗）
 // 用真的 data.json 跑一輪：沒有任何變更時，合併結果必須和原檔一模一樣
-if (require('fs').existsSync(process.argv[3] || path.join(__dirname, '..', 'data.json'))) {
-  const real = JSON.parse(require('fs').readFileSync(process.argv[3] || path.join(__dirname, '..', 'data.json'), 'utf8'));
+const realPath = process.argv[3] || path.join(__dirname, '..', 'data.json');
+if (require('fs').existsSync(realPath)) {
+  const real = JSON.parse(require('fs').readFileSync(realPath, 'utf8'));
   const { shared, local } = splitState(real);
   const m = mergeShared(shared, shared, shared);
   assert.ok(deepEqual(m.merged, shared) && !m.fromRemote && !m.needsWrite);
   assert.ok(deepEqual(Object.assign({}, local, m.merged), real), '拆開再合回來要等於原檔');
   console.log('    （真實 data.json：共用 ' + Object.keys(shared).length + ' 個欄位、本機 ' + Object.keys(local).length + ' 個；本機欄位共 ' + JSON.stringify(local).length + ' bytes，佔全檔 ' + Math.round(JSON.stringify(local).length / JSON.stringify(real).length * 100) + '%）');
-  assert.ok(LOCAL_KEYS.every((k) => k in real || k === 'mobileCols' || true));
-  ok('真實 data.json 拆開再合回來完全一致');
+  /* 2026-11-24：原本這行是 LOCAL_KEYS.every((k) => k in real || k === 'mobileCols' || true)，
+     結尾的 || true 讓它永遠成立。它原本想驗「LOCAL_KEYS 的欄位都在 data.json 裡」，
+     但本機欄位現在改存 saveLocalStorage，新的 data.json 本來就可能沒有它們 → 那個前提已經不成立，
+     才會被補上 || true 敷衍過去。
+     改驗真正重要的那件事：真實檔案裡的每個欄位都被分到正確的一邊 ——
+     LOCAL_KEYS 一個都不能漏進 shared（漏了就會跟著同步到別台裝置），
+     其餘欄位也一個都不能被誤分到 local（誤分了就不會同步）。 */
+  for (const k of Object.keys(real)) {
+    if (real[k] === undefined) continue;
+    const isLocal = LOCAL_KEYS.includes(k);
+    assert.strictEqual(k in local, isLocal, `欄位 ${k} 應該${isLocal ? '' : '不'}在 local`);
+    assert.strictEqual(k in shared, !isLocal, `欄位 ${k} 應該${isLocal ? '不' : ''}在 shared`);
+  }
+  ok('真實 data.json 拆開再合回來完全一致，且每個欄位都分到正確的一邊');
+} else {
+  const root = path.join(__dirname, '..');
+  const shown = realPath.startsWith(root) ? path.relative(root, realPath) : realPath;
+  console.log('  - 略過真實 data.json 的檢查：找不到 ' + shown + '（data.json 是個人資料、不進 repo）');
 }
 
 console.log(`\n${n} 項全過`);
