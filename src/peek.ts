@@ -4,6 +4,7 @@ import {
 	Notice,
 	TFile,
 	Platform,
+	Plugin,
 	normalizePath,
 	requestUrl,
 	Scope,
@@ -34,6 +35,12 @@ const DEFAULT_SETTINGS: QuickPeekSettings = {
 	mocPath: "",
 	relatedCount: 6,
 };
+
+/** Peek 用得到的主外掛介面（主程式是 JS，型別在這裡補上） */
+interface PeekHostPlugin extends Plugin {
+	state: { enablePeek?: boolean; peek?: Partial<QuickPeekSettings> };
+	saveState(): Promise<void>;
+}
 
 interface ResolvedImage {
 	src: string;
@@ -94,8 +101,9 @@ class MocIndex {
 			let m: RegExpExecArray | null;
 			while ((m = embedRe.exec(line)) !== null) {
 				const link = m[1].trim();
-				if (!this.groups.has(current)) this.groups.set(current, []);
-				this.groups.get(current)!.push(link);
+				const links = this.groups.get(current) ?? [];
+				links.push(link);
+				this.groups.set(current, links);
 			}
 		}
 	}
@@ -184,12 +192,12 @@ async function fetchImageBlob(
 const CONTAINER_SELECTOR = ".canvas-wrapper";
 
 export class PeekModule {
-	plugin: any;
+	plugin: PeekHostPlugin;
 	app: App;
 	settings: QuickPeekSettings = DEFAULT_SETTINGS;
 	mocIndex!: MocIndex;
 
-	constructor(plugin: any) {
+	constructor(plugin: PeekHostPlugin) {
 		this.plugin = plugin;
 		this.app = plugin.app;
 		this.mocIndex = new MocIndex(plugin.app);
@@ -515,8 +523,8 @@ export class PeekModule {
 
 	loadSettings() {
 		const st = this.plugin.state;
-		st.peek = Object.assign({}, DEFAULT_SETTINGS, st.peek);
-		this.settings = st.peek;
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, st.peek);
+		st.peek = this.settings;   // 兩邊握同一個物件，設定頁改了立刻生效
 	}
 	async saveSettings() {
 		await this.plugin.saveState();
@@ -648,7 +656,7 @@ class PeekOverlay {
 		const relTitle = this.sidebarEl.createDiv({ cls: "qp-sidebar-title" });
 		relTitle.setText(t("Related"));
 		this.relatedEl = this.sidebarEl.createDiv({ cls: "qp-related-grid" });
-		this.sidebarEl.style.display = "none"; // 預設隱藏，有相關圖才顯示
+		this.sidebarEl.setCssStyles({ display: "none" }); // 預設隱藏，有相關圖才顯示
 
 		// 桌機：四邊 + 四角皆可拖曳調整視窗大小（圖片跟著縮放）
 		if (!Platform.isMobile) this.buildResizeHandles();
@@ -723,10 +731,12 @@ class PeekOverlay {
 	private async copyImage() {
 		const toPng = (source: CanvasImageSource, w: number, h: number) =>
 			new Promise<Blob>((res, rej) => {
-				const canvas = activeDocument.createElement("canvas");
+				const canvas = createEl("canvas");
 				canvas.width = w;
 				canvas.height = h;
-				canvas.getContext("2d")!.drawImage(source, 0, 0);
+				const ctx = canvas.getContext("2d");
+				if (!ctx) return rej(new Error(t("PNG conversion failed")));
+				ctx.drawImage(source, 0, 0);
 				canvas.toBlob(
 					(b) => (b ? res(b) : rej(new Error(t("PNG conversion failed")))),
 					"image/png"
@@ -769,7 +779,7 @@ class PeekOverlay {
 	/** 載入並渲染側欄的相關圖片（同 MOC 群組，隨機取樣） */
 	private async loadRelated(info: ResolvedImage) {
 		this.relatedEl.empty();
-		this.sidebarEl.style.display = "none";
+		this.sidebarEl.setCssStyles({ display: "none" });
 
 		const moc = this.plugin.settings.mocPath;
 		if (!moc) return;
@@ -811,14 +821,14 @@ class PeekOverlay {
 			more.setText("+" + remain);
 		}
 
-		if (shown > 0) this.sidebarEl.style.display = "";
+		if (shown > 0) this.sidebarEl.setCssStyles({ display: "" });
 	}
 
 	/** 點側欄縮圖：把預覽切換到該圖（加進 list 並跳過去） */
 	private openByFile(file: TFile) {
 		const src = this.plugin.app.vault.getResourcePath(file);
 		// 建一個臨時 img 當作 list 項，讓既有 show 流程能解析
-		const tmp = activeDocument.createElement("img");
+		const tmp = createEl("img");
 		tmp.src = src;
 		tmp.setAttribute("data-qp-moc-path", file.path);
 		this.list.push(tmp);
@@ -1026,7 +1036,7 @@ class PeekOverlay {
 			nw: "nwse-resize",
 			se: "nwse-resize",
 		};
-		activeDocument.body.style.cursor = CURSORS[dir] ?? "";
+		activeDocument.body.setCssStyles({ cursor: CURSORS[dir] ?? "" });
 
 		const startX = evt.clientX;
 		const startY = evt.clientY;
@@ -1074,7 +1084,7 @@ class PeekOverlay {
 		   期間 body 的 cursor 也卡在 resize 樣式。
 		   同時把清理函式存起來，讓拖曳中被 Esc／unload 關掉時 destroy() 能一併收乾淨。 */
 		const onUp = () => {
-			activeDocument.body.style.cursor = "";
+			activeDocument.body.setCssStyles({ cursor: "" });
 			activeDocument.removeEventListener("pointermove", onMove);
 			activeDocument.removeEventListener("pointerup", onUp);
 			activeDocument.removeEventListener("pointercancel", onUp);
@@ -1097,7 +1107,7 @@ class PeekOverlay {
 		this.ty = 0;
 		this.applyTransform(true);
 		this.panelEl.removeClass("qp-dismissing");
-		this.backdropEl.style.opacity = "";
+		this.backdropEl.setCssStyles({ opacity: "" });
 	}
 
 	private bindStageEvents() {
@@ -1179,7 +1189,7 @@ class PeekOverlay {
 
 					// 只有往下拖才淡出（往上拖單純跟手，放開會彈回）
 					const p = Math.min(1, Math.max(0, dy) / 320);
-					this.backdropEl.style.opacity = String(1 - p * 0.85);
+					this.backdropEl.setCssStyles({ opacity: String(1 - p * 0.85) });
 				} else {
 					// 一般平移（桌機，或手機已放大）
 					this.tx = this.panStart.tx + dx;
@@ -1258,47 +1268,47 @@ class PeekOverlay {
 
 
 /* 設定區塊：由 src/main.js 的統一設定頁呼叫 */
-export function renderPeekSettings(containerEl: HTMLElement, plugin: any) {
+export function renderPeekSettings(containerEl: HTMLElement, plugin: PeekHostPlugin) {
 	const st = plugin.state;
 	/* 就地補預設值，不要換掉物件（2026-09-30）。
 	   PeekModule.settings 握著 st.peek 的參照；這裡以前每開一次設定頁就換成新物件，
 	   設定頁改的是新的、執行中讀的是舊的 → 改了要重載外掛才生效。 */
-	st.peek = Object.assign(st.peek || {}, Object.assign({}, DEFAULT_SETTINGS, st.peek));
-	const s = st.peek;
-	const save = () => plugin.saveState();
+	const s: QuickPeekSettings = Object.assign(st.peek || {}, Object.assign({}, DEFAULT_SETTINGS, st.peek));
+	st.peek = s;
+	const save = () => { void plugin.saveState(); };
 
 	new Setting(containerEl)
 		.setName(t('Click an image to open the preview'))
 		.setDesc(t('Desktop: double-click (single click keeps native behavior). Mobile: single tap in notes, double tap on Canvas'))
-		.addToggle((t: any) => t.setValue(s.dblclickToOpen !== false).onChange((v: boolean) => { s.dblclickToOpen = v; save(); }));
+		.addToggle((c) => c.setValue(s.dblclickToOpen !== false).onChange((v) => { s.dblclickToOpen = v; save(); }));
 
 	new Setting(containerEl)
 		.setName(t('Press Space to open the preview'))
 		.setDesc(t('Press Space while hovering an image (or with an image node selected on Canvas)'))
-		.addToggle((t: any) => t.setValue(s.spaceToOpen !== false).onChange((v: boolean) => { s.spaceToOpen = v; save(); }));
+		.addToggle((c) => c.setValue(s.spaceToOpen !== false).onChange((v) => { s.spaceToOpen = v; save(); }));
 
 	new Setting(containerEl)
 		.setName(t('Show action buttons'))
 		.setDesc(t('Copy / open-in-system buttons in the preview window'))
-		.addToggle((t: any) => t.setValue(s.showActions !== false).onChange((v: boolean) => { s.showActions = v; save(); }));
+		.addToggle((c) => c.setValue(s.showActions !== false).onChange((v) => { s.showActions = v; save(); }));
 
 	new Setting(containerEl)
 		.setName(t('Background blur'))
 		.setDesc(t('Turn off on low-end devices for better performance'))
-		.addToggle((t: any) => t.setValue(s.backdropBlur !== false).onChange((v: boolean) => { s.backdropBlur = v; save(); }));
+		.addToggle((c) => c.setValue(s.backdropBlur !== false).onChange((v) => { s.backdropBlur = v; save(); }));
 
 	new Setting(containerEl)
 		.setName(t('Excluded images (CSS selectors)'))
 		.setDesc(t('Images matching these selectors will not trigger the preview'))
-		.addText((t: any) => t.setValue(s.excludeSelectors || '').onChange((v: string) => { s.excludeSelectors = v; save(); }));
+		.addText((c) => c.setValue(s.excludeSelectors || '').onChange((v) => { s.excludeSelectors = v; save(); }));
 
 	new Setting(containerEl)
 		.setName(t('MOC note for related images'))
 		.setDesc(t('Grouped by ## headings; the sidebar shows other images in the same group. Empty = sidebar off'))
-		.addText((t: any) => t.setValue(s.mocPath || '').onChange((v: string) => { s.mocPath = v; save(); }));
+		.addText((c) => c.setValue(s.mocPath || '').onChange((v) => { s.mocPath = v; save(); }));
 
 	new Setting(containerEl)
 		.setName(t('Number of related images in the sidebar'))
-		.addSlider((sl: any) => sl.setLimits(1, 12, 1).setValue(s.relatedCount || 6).setDynamicTooltip()
-			.onChange((v: number) => { s.relatedCount = v; save(); }));
+		.addSlider((sl) => sl.setLimits(1, 12, 1).setValue(s.relatedCount || 6)
+			.onChange((v) => { s.relatedCount = v; save(); }));
 }
