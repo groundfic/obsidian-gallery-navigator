@@ -1205,6 +1205,13 @@ body.is-mobile {
       像沒對齊。class 由 renderNoteWall 在建立 .gn-head-acts 的同一個分支掛上
       （不用 :has()，上架規範禁用）。搜尋牆／標籤牆沒有按鈕，維持置中。 */
 .is-mobile .gn-main-head.gn-head-has-acts { text-align: left; }
+/* 手機：表頭最左的「‹ 回資料夾」（2026-12-24，見 addPaneBack）。有它在，搜尋牆／標籤牆的標題也改左靠。
+   高度維持 44px 好按；寬度收窄、往左外推，讓箭頭的筆畫大致對齊卡片左緣。 */
+.is-mobile .gn-main-head.gn-head-has-back { text-align: left; gap: 2px; }
+.is-mobile .gn-btn.gn-head-back { flex: none; width: 32px; margin-left: -10px; color: var(--text-normal); }
+.is-mobile .gn-head-back svg { transition: transform .3s cubic-bezier(.22, .61, .36, 1); }
+/* 停在資料夾欄時，右側露出的一角會看到這顆 → 轉成「›」，提示右邊是卡片牆 */
+.is-mobile .gn-split[data-pane="tree"] .gn-head-back svg { transform: rotate(180deg); }
 .is-mobile .gn-bar-title-text { font-size: 17px; }
 
 .is-mobile .gn-tnode { padding-top: 9px; padding-bottom: 9px; }   /* 好點一點 */
@@ -1902,6 +1909,7 @@ body:not(.is-mobile) .gn-card:not(.gn-has-img) .gn-date { margin-top: auto; padd
          以前這裡少了 body:not(.is-mobile) 只有 (0,5,0)。 */
   .gn-tnode:not(.gn-thaskids) > .gn-tslot > .gn-tthumb { transition: none; }
   .gn-tnode:active { transform: none; }
+  .is-mobile .gn-head-back svg { transition: none; }
   body:not(.is-mobile) .gn-tnode:not(.gn-thaskids):hover > .gn-tslot > .gn-tthumb { transform: none; }
   /* 之前漏掉的四組過渡（2026-11-24 補）。四條都與原規則同特異度、寫在後面所以贏：
        卡片 hover 浮起        .gn-card                             (0,1,0)

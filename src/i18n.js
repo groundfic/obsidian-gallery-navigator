@@ -142,6 +142,7 @@ const ZH_TW = {
   // ── 最愛 / 樹選單 ──
   'Favorites': '最愛', 'Remove from favorites': '從最愛移除', 'Add to favorites': '加入最愛',
   'Gallery render error: {{msg}}': '⚠️ Gallery render 錯誤：{{msg}}',
+  'Back to folders': '回到資料夾',
   'Expand folder pane': '展開資料夾面板', 'Collapse folder pane': '收合資料夾面板',
   'Collapse': '收合', 'Expand': '展開', 'Create here': '在此新建', 'Copy path': '複製路徑',
   'Color': '顏色', 'Auto (by name)': '自動（依名稱）', 'Show text preview': '顯示內文',

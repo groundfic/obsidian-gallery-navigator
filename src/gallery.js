@@ -1729,6 +1729,18 @@ class GalleryView extends ItemView {
     if (pane === 'cards') requestAnimationFrame(() => this.relayoutWalls());
   }
 
+  /* 手機：卡片牆表頭最左邊的「‹」＝回資料夾欄（2026-12-24 使用者要求）。
+     往右滑本來就能回去，但畫面上沒有任何提示。標題文字一起可點，觸控範圍比較大。
+     停在資料夾欄時，CSS 會把露在右側的這顆轉成「›」；那時的點擊由 main 的 capture click 接走。 */
+  addPaneBack(head) {
+    if (!document.body.classList.contains('is-mobile')) return;
+    head.addClass('gn-head-has-back');
+    const back = this.mkBarBtn(head, 'chevron-left', t('Back to folders'), { cls: 'gn-head-back' });
+    head.prepend(back);
+    const title = head.querySelector('.gn-bar-title-text');
+    for (const el of [back, title]) if (el) el.onclick = (e) => { e.stopPropagation(); this.setPane('tree'); };
+  }
+
   // 手機：點資料夾/標籤 → 滑到右邊卡片欄（帶過場動畫）
   gotoCardsMobile() {
     if (!document.body.classList.contains('is-mobile')) return;
@@ -3267,10 +3279,16 @@ class GalleryView extends ItemView {
     else pop.style.top = (rect.bottom + 6) + 'px';
     pop.toggleClass('gn-pop-up', up);
 
+    /* 左右邊界：手機抽屜以畫廊本身的範圍為準，不能用視窗寬。
+       Obsidian 1.16 的 iPhone 側欄視窗與整支手機同寬（402），只露出左邊 338，
+       用 innerWidth 夾會讓面板右半邊落在看不見的地方（2026-12-23 實機截圖）。 */
+    const root = anchor.closest('.workspace-drawer') && anchor.closest('.gn-root');
+    const box = root ? root.getBoundingClientRect() : { left: 0, right: win.innerWidth };
+    pop.style.maxWidth = root ? (box.right - box.left - 16) + 'px' : '';
     const w = pop.offsetWidth;
     const centered = rect.left + rect.width / 2 - w / 2;
     pop.style.right = '';
-    pop.style.left = Math.max(8, Math.min(centered, win.innerWidth - w - 8)) + 'px';
+    pop.style.left = Math.max(box.left + 8, Math.min(centered, box.right - w - 8)) + 'px';
     pop.addClass('gn-pop-center');
   }
 
@@ -4733,7 +4751,7 @@ class GalleryView extends ItemView {
     let files, head;
     if (tag === '__untagged__') { files = idx.untagged; head = t('Untagged'); }
     else if (tag && idx.map.has(tag)) { files = [...idx.map.get(tag)]; head = '#' + tag; }
-    else { container.createDiv('gn-main-head').setText(t('Tags')); container.createDiv('gn-empty').setText(t('Pick a tag on the left')); return; }
+    else { const h = container.createDiv('gn-main-head'); h.createSpan({ cls: 'gn-bar-title-text', text: t('Tags') }); this.addPaneBack(h); container.createDiv('gn-empty').setText(t('Pick a tag on the left')); return; }
     this.renderNoteWall(container, null, files, head);
   }
 
@@ -5634,6 +5652,7 @@ class GalleryView extends ItemView {
     } else {
       head.createSpan({ cls: 'gn-bar-title-text', text: headText });
     }
+    this.addPaneBack(head);
 
     /* 右上角：（桌機）新建 / 標籤 / 版面 / 攤平（2026-08-10 從工具列移來，2026-08-11 手機也沿用；
        新建是 2026-11-21 才從桌機膠囊列移來，手機沒有這顆，見下方）。
