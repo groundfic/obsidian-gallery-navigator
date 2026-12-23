@@ -52,6 +52,7 @@ done
 PY_TESTS=(
   "tests/reorder-harness.py|手機資料夾排序（無頭瀏覽器模擬觸控）"
   "tests/hover-sticky.py|手機點過之後 hover 不黏住、桌機 hover 還在"
+  "tests/native-chrome.py|手機原生介面（Obsidian 1.16）不蓋住畫廊的內容與工具列"
 )
 if command -v python3 >/dev/null 2>&1 && python3 -c "import playwright" >/dev/null 2>&1; then
   for entry in "${PY_TESTS[@]}"; do

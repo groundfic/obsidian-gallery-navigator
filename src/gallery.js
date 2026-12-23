@@ -1283,7 +1283,8 @@ class GalleryView extends ItemView {
     if (this._morePop) { this.closeMorePopover(); return; }   // 再點一次＝收起（走同一條路徑，才會一併清事件）
     this.closeListPopover();   // 浮層互斥：同時開兩個會有兩顆錨點都亮著
     const state = this.plugin.state;
-    const pop = document.body.createDiv('gn-more-pop');
+    const doc = anchor.ownerDocument;   // 開在按鈕所在的視窗，見 placePopover
+    const pop = doc.body.createDiv('gn-more-pop');
     this._morePop = pop;
     /* 選單開著時錨點鈕維持 hover 樣式。has-active-menu 是 **Obsidian 原生**就有的 class，
        語意正是「這顆鈕的選單正開著」，主題（Velocity 等）本來就把它跟 :hover / :active
@@ -1526,14 +1527,16 @@ class GalleryView extends ItemView {
     const esc = (e) => { if (e.key === 'Escape') this.closeMorePopover(); };
     this._moreCloser = closer; this._moreEsc = esc;
     setTimeout(() => {
-      document.addEventListener('mousedown', closer);
-      document.addEventListener('keydown', esc);
+      if (this._morePop !== pop) return;   // 還沒掛上就被關掉了
+      doc.addEventListener('mousedown', closer);
+      doc.addEventListener('keydown', esc);
     }, 0);
   }
 
   closeMorePopover() {
-    if (this._moreCloser) { document.removeEventListener('mousedown', this._moreCloser); this._moreCloser = null; }
-    if (this._moreEsc) { document.removeEventListener('keydown', this._moreEsc); this._moreEsc = null; }
+    const doc = this._morePop ? this._morePop.ownerDocument : document;
+    if (this._moreCloser) { doc.removeEventListener('mousedown', this._moreCloser); this._moreCloser = null; }
+    if (this._moreEsc) { doc.removeEventListener('keydown', this._moreEsc); this._moreEsc = null; }
     // ⚠️ 錨點可能已被 render 重建（class 隨舊 DOM 一起消失），但這裡照樣要清 ——
     //    否則整頁重畫時若剛好沿用同一顆元素，會留下永遠亮著的鈕。
     if (this._moreAnchor) { this.markAnchorOpen(this._moreAnchor, false); this._moreAnchor = null; }
@@ -3252,19 +3255,22 @@ class GalleryView extends ItemView {
        · 水平：與錨點**置中對齊**，夾在視窗內留 8px 邊距
        · 動畫原點跟著方向翻（gn-pop-up / gn-pop-center，見 gallery.css）
      ⚠️ 一定要在**內容填完之後**呼叫：空浮層量到的 offsetWidth 不是最終寬度。
-     ⚠️ 設 left 前要清掉 right —— fixed 元素兩端都有值時寬度會被拉開撐爆。 */
+     ⚠️ 設 left 前要清掉 right —— fixed 元素兩端都有值時寬度會被拉開撐爆。
+     ⚠️ 視窗一律取錨點所在的那個（2026-12-23）：Obsidian 1.16 起手機側欄是獨立的 web view，
+        掛在主視窗 document.body 的浮層會被側欄整片蓋住，看起來像按了沒反應。桌機彈出視窗同理。 */
   placePopover(pop, anchor) {
+    const win = anchor.ownerDocument.defaultView || window;
     const rect = anchor.getBoundingClientRect();
-    const up = rect.top > window.innerHeight * 0.5;
+    const up = rect.top > win.innerHeight * 0.5;
     pop.style.top = ''; pop.style.bottom = '';
-    if (up) pop.style.bottom = (window.innerHeight - rect.top + 6) + 'px';
+    if (up) pop.style.bottom = (win.innerHeight - rect.top + 6) + 'px';
     else pop.style.top = (rect.bottom + 6) + 'px';
     pop.toggleClass('gn-pop-up', up);
 
     const w = pop.offsetWidth;
     const centered = rect.left + rect.width / 2 - w / 2;
     pop.style.right = '';
-    pop.style.left = Math.max(8, Math.min(centered, window.innerWidth - w - 8)) + 'px';
+    pop.style.left = Math.max(8, Math.min(centered, win.innerWidth - w - 8)) + 'px';
     pop.addClass('gn-pop-center');
   }
 
@@ -3284,7 +3290,8 @@ class GalleryView extends ItemView {
       if (same) return;        // 同一顆鈕 = toggle 關閉
     }
     this.closeMorePopover();   // 浮層互斥
-    const pop = document.body.createDiv('gn-more-pop gn-list-pop');
+    const doc = anchor.ownerDocument;   // 開在按鈕所在的視窗，見 placePopover
+    const pop = doc.body.createDiv('gn-more-pop gn-list-pop');
     this._listPop = pop;
     this._listAnchor = anchor;
     this.markAnchorOpen(anchor, true);
@@ -3316,14 +3323,16 @@ class GalleryView extends ItemView {
     const esc = (e) => { if (e.key === 'Escape') this.closeListPopover(); };
     this._listCloser = closer; this._listEsc = esc;
     setTimeout(() => {
-      document.addEventListener('mousedown', closer);
-      document.addEventListener('keydown', esc);
+      if (this._listPop !== pop) return;   // 還沒掛上就被關掉了
+      doc.addEventListener('mousedown', closer);
+      doc.addEventListener('keydown', esc);
     }, 0);
   }
 
   closeListPopover() {
-    if (this._listCloser) { document.removeEventListener('mousedown', this._listCloser); this._listCloser = null; }
-    if (this._listEsc) { document.removeEventListener('keydown', this._listEsc); this._listEsc = null; }
+    const doc = this._listPop ? this._listPop.ownerDocument : document;
+    if (this._listCloser) { doc.removeEventListener('mousedown', this._listCloser); this._listCloser = null; }
+    if (this._listEsc) { doc.removeEventListener('keydown', this._listEsc); this._listEsc = null; }
     if (this._listAnchor) { this.markAnchorOpen(this._listAnchor, false); this._listAnchor = null; }
     if (this._listPop) { this._listPop.remove(); this._listPop = null; }
   }

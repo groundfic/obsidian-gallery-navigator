@@ -874,7 +874,7 @@ body:not(.is-mobile) .gn-card:hover {
    改成 --gn-bar-h ＋ 12px，現值算出來仍是 70px，畫面位置不變。
    桌機沒有底部工具列（工具列在頂部），--gn-bar-h 也只定義在 body.is-mobile → 維持上面的 70px。
    特異度 (0,2,0) 贏過 .gn-selbar 的 (0,1,0)。 */
-.is-mobile .gn-selbar { bottom: calc(var(--gn-bar-h) + 12px); }
+.is-mobile .gn-selbar { bottom: calc(var(--gn-bar-h) + var(--gn-native-bottom, 0px) + 12px); }
 .gn-selbar-count { font-size: 12px; font-weight: 600; color: var(--text-normal); padding: 0 8px 0 4px; }
 .gn-selbar-btn {
   width: 34px; height: 34px; display: flex; align-items: center; justify-content: center;
@@ -1140,7 +1140,9 @@ body:not(.is-mobile) .gn-card.gn-has-img .gn-fileicon { min-height: 56.25cqw; } 
   left: 0; right: 0; bottom: 0; top: auto;   /* 貼齊畫面底邊；再往下就會戳進抽屜、露出色差 */
   z-index: 5;
   width: 100%; max-width: none; margin: 0;
-  padding: var(--gn-bar-pt) 24px 6px;
+  /* 下緣多墊 --gn-native-bottom：Obsidian 1.16 起 iPhone 側欄底部浮著原生按鈕（見檔案後段「原生介面」）。
+     用 padding 不用 bottom 位移：實色底一路鋪到底，卡片才不會從工具列下方露出來。 */
+  padding: var(--gn-bar-pt) 24px calc(6px + var(--gn-native-bottom, 0px));
   border-radius: 0;
   border: none;
   /* 實色底（2026-08-11 取消漸層）。原本是 `linear-gradient(transparent → --gn-mobile-bg 88%)`，
@@ -1186,13 +1188,13 @@ body.is-mobile {
    ⚠️ 教訓：共用 class 只該承載「外觀」，不要順便夾帶「哪個平台才顯示」的語意。 */
 /* 內容底部留白 ＝ 工具列高 + 安全區。以前寫死 70px 與實際高度（66px）各走各的，
    工具列一改高就會被擋住或多留一截；改成吃同一個變數。 */
-.is-mobile .gn-tree-scroll, .is-mobile .gn-main { padding-top: 2px; padding-bottom: calc(var(--gn-bar-h) + env(safe-area-inset-bottom)); }
+.is-mobile .gn-tree-scroll, .is-mobile .gn-main { padding-top: 2px; padding-bottom: calc(var(--gn-bar-h) + var(--gn-native-bottom, 0px) + env(safe-area-inset-bottom)); }
 /* 左欄底部的操作條（資料夾多選／排序模式的提示與「完成」）要墊高到工具列上方（2026-09-30）。
    手機的工具列是絕對定位釘在 gn-root 底部（z-index: 5、實色底、高 --gn-bar-h），
    而操作條是左欄 flex 直向的最後一項、貼在同一個底邊 → 整條被工具列蓋住，
    進了模式卻看不到提示、也找不到「完成」可以離開（08-18 的多選模式在手機上也一直是這樣）。
    兩者都以 gn-root 的底邊為基準，所以墊一個工具列的高度就剛好落在它正上方。 */
-.is-mobile .gn-tselbar { margin-bottom: calc(var(--gn-bar-h) + 8px); }
+.is-mobile .gn-tselbar { margin-bottom: calc(var(--gn-bar-h) + var(--gn-native-bottom, 0px) + 8px); }
 
 /* 手機：牆內表頭的麵包屑置中 + 放大（2026-07-20 使用者要求）。
    桌機同樣走 .gn-main-head（2026-08-10 麵包屑移回右欄），但只吃上面那組基礎樣式，
@@ -2153,7 +2155,8 @@ body.gn-drawer-skin.is-mobile .workspace-drawer .workspace-leaf-content::before 
       （原生與 Velocity 都**沒有**在手機給 .workspace-drawer-inner 加 safe-area 內距，
         舊 snippet 註解裡「白塊＝上內距」的診斷對現在的版本已經不成立。）
    內距歸零仍保留：抽屜若有自己的上緣留白，一併吃掉；安全區由第 2 段在捲動容器內部補回。 */
-body.gn-drawer-skin.is-mobile .workspace-drawer-inner {
+/* ⚠️ 排除 has-native-chrome（2026-12-23）：那時的上內距是留給原生 vault 名稱的，歸零會疊在一起。 */
+body.gn-drawer-skin.is-mobile:not(.has-native-chrome) .workspace-drawer-inner {
   padding-top: 0 !important;
 }
 body.gn-drawer-skin.is-mobile .workspace-drawer .workspace-leaf-content > .view-header {
@@ -2166,7 +2169,7 @@ body.gn-drawer-skin.is-mobile .workspace-drawer .workspace-leaf-content > .view-
 body.gn-drawer-skin.is-mobile .gn-main,
 body.gn-drawer-skin.is-mobile .gn-tree-scroll {
   --gn-top-fade: calc(env(safe-area-inset-top) + 40px);
-  --gn-bottom-fade: 60px;
+  --gn-bottom-fade: calc(60px + var(--gn-native-bottom, 0px));
   padding-top: calc(env(safe-area-inset-top) + 8px);
   -webkit-mask-image: linear-gradient(to bottom,
     transparent 0, #000 var(--gn-top-fade),
@@ -2180,6 +2183,32 @@ body.gn-drawer-skin.is-mobile .gn-root.gn-search-on .gn-main,
 body.gn-drawer-skin.is-mobile .gn-root.gn-search-on .gn-tree-scroll {
   padding-top: 8px;
 }
+
+/* ═══ 手機「原生介面」（2026-12-23，Obsidian 1.16）═══
+   Obsidian 1.16 起，手機側欄的 vault 名稱（上）與分頁膠囊、⋯、設定（下）改由系統原生元件畫，
+   浮在網頁**上面** —— z-index 管不到，只能讓位。body 會掛 .has-native-chrome；
+   使用者在 Obsidian 外觀設定關掉原生介面時沒有這個 class，下面全部不生效、走原本的版面。
+     · 上：Obsidian 已經用 .workspace-drawer-inner 的 padding-top 留好位置（含安全區），
+           所以我們不歸零（見上面第 1 段），捲動容器也不再補一次安全區。
+     · 下：Obsidian 只給自家的清單留白，外掛檢視要自己讓。高度比照它的 .workspace-drawer-bottom-strip
+           （那是一條會吃掉點擊的透明層，按鈕必須整顆在它上面）。
+   不綁 gn-drawer-skin：關掉「抽屜外觀一致」的人一樣會被蓋住。 */
+body.is-sidebar-web-view.has-native-chrome.is-phone:not(.is-android) .workspace-drawer .gn-root,
+body.has-native-chrome.is-phone:not(.is-android) .workspace-drawer.is-docking .gn-root {
+  --gn-native-bottom: calc(var(--native-toolbar-clearance, 76px) + 8px);
+}
+body.has-native-chrome.is-phone.is-android .workspace-drawer.has-native-bottom-bar .gn-root {
+  --gn-native-bottom: calc(var(--safe-area-inset-bottom, 0px) + 80px);
+}
+body.has-native-chrome.is-mobile .workspace-drawer .gn-root .gn-main,
+body.has-native-chrome.is-mobile .workspace-drawer .gn-root .gn-tree-scroll {
+  --gn-top-fade: 16px;
+  padding-top: 8px;
+  /* 左右留白 6 → 16px：原生的 vault 名稱與膠囊縮在約 28px，內容只留 6px 會顯得貼邊、很擠 */
+  padding-left: 16px;
+  padding-right: 16px;
+}
+body.has-native-chrome.is-mobile .workspace-drawer .gn-search-row { padding-top: 8px; }
 
 /* ═══ 桌機深色的卡片（2026-11-16）═══
    問題：深色主題的牆面比 --background-primary 亮（Velocity 實測牆 ≈ rgb(38,38,40)、primary ≈ rgb(30,30,31)），
