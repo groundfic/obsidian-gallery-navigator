@@ -1303,6 +1303,14 @@ function createSkeleton(url) {
   return wrap;
 }
 
+/** 把尺寸也寫成 <img> 的 width／height 屬性（2026-12-25）。
+ *  Cupertino 之類的主題會把筆記裡的圖片一律拉成 width: 100%，只跳過有 width 屬性的；
+ *  只寫在 CSS 的話權重比它低，小圖示會被拉成一整條。 */
+function fixImgSize(img, px) {
+  img.setAttribute('width', String(px));
+  img.setAttribute('height', String(px));
+}
+
 /** 網域列：favicon ＋ 裸網域（favicon 載不到時退回地球 icon） */
 function buildDomainRow(hostname) {
   const row = document.createElement('div');
@@ -1310,6 +1318,7 @@ function buildDomainRow(hostname) {
 
   const fav = document.createElement('img');
   fav.className = 'lcp-favicon';
+  fixImgSize(fav, 14);
   fav.src = faviconUrl(hostname);
   fav.onerror = () => {
     const span = document.createElement('span');
@@ -1535,6 +1544,7 @@ async function renderCard(wrap, url, meta, opts = {}) {
     if (src && imgKind === 'avatar') {
       const av = document.createElement('img');
       av.className = 'lcp-thread-avatar';
+      fixImgSize(av, 28);
       av.src = src;
       av.onerror = () => av.remove();
       head.appendChild(av);
@@ -1595,6 +1605,7 @@ async function renderCard(wrap, url, meta, opts = {}) {
     stage.className = 'lcp-icon-stage';
     const iconImg = document.createElement('img');
     iconImg.className = 'lcp-icon-img';
+    fixImgSize(iconImg, 96);
     iconImg.src = src;
     stage.appendChild(iconImg);
     body.appendChild(buildTitle(meta));

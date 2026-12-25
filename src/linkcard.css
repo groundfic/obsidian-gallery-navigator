@@ -63,7 +63,8 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.lcp-favicon {
+/* 寫成兩層：主題的 img:not(.link-favicon) { border-radius } 是 (0,1,1)，單一 class 會輸 */
+.lcp-domain .lcp-favicon {
   width: 14px;
   height: 14px;
   border-radius: 3px;
